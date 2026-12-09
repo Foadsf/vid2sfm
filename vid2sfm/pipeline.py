@@ -100,6 +100,11 @@ class PipelineConfig:
     completion_cmd: str = ""
     completion_resolution: int = 128
     completion_frames: int = 32
+    # Pair retrieval (vid2sfm.retrieval): auto = RootSIFT signature for turntable cross-ring pairs, none for hand-held.
+    retrieval: str = "auto"
+    retrieval_topk: int = 5
+    avit_checkpoint: str = ""
+    avit_glimpses: int = 4
 
     @property
     def video_path(self) -> str:  # single-ring convenience (Studio v2 naming)
@@ -236,6 +241,8 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
               "feat": cfg.max_features, "win": cfg.match_window, "cam": [cfg.camera_model, camera_mode],
               "tt": cfg.turntable, "mask": str(mask_dir), "adapter": cfg.adapter_cmd,
               "f": focal_px, "pp": list(cfg.principal_px) if cfg.principal_px else None}
+    if cfg.retrieval != "auto" or cfg.retrieval_topk != 5:  # keeps earlier caches valid for the default
+        s2_key["ret"] = [cfg.retrieval, cfg.retrieval_topk, cfg.avit_checkpoint, cfg.avit_glimpses]
     s2_cached = dag.is_cached("02_sfm", s2_key)
     stage(StageProgressEvent(1, STAGE_TITLES[1], "running", 30,
                              f"Verifying view graph & solving {cfg.sfm_algo.upper()}..."))
@@ -245,17 +252,38 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         if cfg.sfm_algo in ("glomap", "colmap"):
             matcher = HybridFeatureMatcher(cfg.matcher, Path(cfg.onnx_matcher_path) if cfg.onnx_matcher_path else None,
                                            cfg.compute_backend, max_features=cfg.max_features)
+            method = cfg.retrieval if cfg.retrieval != "auto" else ("rootsift" if cfg.turntable else "none")
+
+            def _globals(descs):
+                from .retrieval import global_descriptors
+
+                g, info = global_descriptors(method, frames, descs, cfg.avit_checkpoint, cfg.allow_noncommercial,
+                                             cfg.avit_glimpses, log)
+                graph_extra["retrieval"] = info
+                return g
+
+            graph_extra: Dict[str, object] = {"retrieval": {"method": method}}
             if cfg.turntable:
-                from .turntable import build_turntable_circular_and_crossring_pairs, global_descriptor
+                from .turntable import build_turntable_circular_and_crossring_pairs
 
                 def pairs(descs):
-                    g = np.array([global_descriptor(d) for d in descs])
-                    return build_turntable_circular_and_crossring_pairs(ring_counts, g, cfg.match_window, 5)
+                    return build_turntable_circular_and_crossring_pairs(ring_counts, _globals(descs),
+                                                                        cfg.match_window, cfg.retrieval_topk)
+            elif method != "none":
+                from .retrieval import retrieval_pairs
+
+                def pairs(descs):
+                    seq = set(sequential_pairs(len(frames), cfg.match_window))
+                    extra = set(retrieval_pairs(_globals(descs), cfg.retrieval_topk, cfg.match_window)) - seq
+                    graph_extra["retrieval"]["added_pairs"] = len(extra)  # type: ignore[index]
+                    log(f"[RETRIEVAL] {method}: +{len(extra)} loop-closure candidate pairs beyond the sequential window")
+                    return sorted(seq | extra)
             else:
                 pairs = sequential_pairs(len(frames), cfg.match_window)
             graph = build_verified_database(frames, sfm_dir / "database.db", matcher, pairs, camera_mode,
                                             cfg.camera_model, mask_dir, cfg.turntable, cancel=cancel,
                                             on_log=log, focal_px=focal_px, principal_px=cfg.principal_px).to_dict()
+            graph.update(graph_extra)
         model = run_sfm_solver(cfg.sfm_algo, kf_dir, sfm_dir / "database.db", sfm_dir, names, cancel, log,
                                cfg.adapter_cmd or None, refine_focal=focal_px is None)
         c, i, p = read_colmap_binary_model(model)

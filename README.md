@@ -34,6 +34,14 @@ vid2sfm --list-devices                          # OpenCL devices and ONNX Runtim
 
 Output folder: `pointclouds/cloud.{ply,pcd,las,laz,e57,xyz}`, `meshes/model.{step,glb,gltf,obj,ply,stl,3mf,dae,off,vtk,x3d}`, `sparse/` (COLMAP binary model), `manifest.json` (input SHA-256, full config, keyframe/SfM/BA/surface reports, frame and unit, every file written and every format skipped with the reason), and `_work/` (frames, database, stage cache).
 
+## Pair retrieval
+
+Which keyframes get matched decides whether loop closures and turntable rings join up. By default vid2sfm matches a sequential window plus exponentially spaced strides, and turntable rings are joined by a mean-RootSIFT signature. `--retrieval avit` replaces that signature with features from an [Active Vision Transformer](https://www.shinjeongkim.com/avit/) (Fry, Kim et al., arXiv 2611.39952; code MIT). aViT reads a frame through a few foveated glimpses into a 32 × 32 canvas that predicts the full-frame features of its backbone, at a fraction of the cost. Each frame is covered with square tiles, so a 16:9 or portrait frame is not centre-cropped. The top `--retrieval-topk` frames outside the sequential window become extra candidate pairs.
+
+Measured on the phone footage, using SfM covisibility as ground truth (frames sharing ≥ 20 points, temporal neighbours excluded): aViT ranks overlapping frames at mAP 0.65 against 0.58 for mean RootSIFT. The full reconstruction did not improve on that 35-keyframe clip: 133 extra candidate pairs, 6 more verified pairs, 35/35 registered either way, 10,281 vs 10,372 points. The sequential window already covers a short clip; retrieval is for long videos and multi-ring turntables, which these test sets don't contain. It is therefore opt-in, and the default is unchanged.
+
+Install it with `pip install --no-deps git+https://github.com/nmjfry/active-vision-transformers` and put `avit_dinov2_vitb14_reg_512.pt` (Apache-2.0 weights, 402 MB, from huggingface.co/Small-ML/aViT) in `%LOCALAPPDATA%\vid2sfm\models` (or `$VID2SFM_MODEL_DIR`), or pass `--avit-checkpoint`. Checkpoints are loaded with `torch.load(weights_only=True)`, so the file cannot run code. The VGGT-Omega encoder checkpoints are non-commercial and need `--allow-noncommercial-weights`; the manifest records the weights' licence.
+
 ## Scan completion
 
 A video never sees everything: the backs of furniture, the floor under a desk, the top of a cabinet. Learned scan completion such as [GenComplete](https://ychgoaround.github.io/projects/GenComplete/) (Chi et al., arXiv 2612.09978) fills those gaps. It conditions a TRELLIS.2 shape prior on the observed surface, on an occupied/free/unknown observation volume and optionally on posed RGB frames, and one of its input settings is a reconstruction from a few RGB frames.

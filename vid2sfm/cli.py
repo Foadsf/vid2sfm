@@ -14,6 +14,7 @@ from typing import Optional, Sequence
 from . import __version__
 from .export import ALL_MESH_FORMATS, ALL_PC_FORMATS, parse_formats
 from .pipeline import PipelineCallbacks, PipelineConfig, StageProgressEvent, run_pipeline
+from .retrieval import AVIT_DEFAULT_CHECKPOINT, RETRIEVAL_METHODS
 from .runtime import CancelToken, PipelineAborted
 from .sfm import ALGO_CATALOG, backend_availability
 
@@ -39,6 +40,15 @@ def build_cli() -> argparse.ArgumentParser:
                    help="Permit CC-BY-NC-SA / research-only engines (blocked by default).")
     g.add_argument("--matcher", choices=("rootsift", "onnx-lightglue"), default="rootsift")
     g.add_argument("--onnx-matcher-path", default="", help="LightGlue-style ONNX matcher (kpts0/kpts1/desc0/desc1).")
+    g.add_argument("--retrieval", choices=RETRIEVAL_METHODS, default="auto",
+                   help="Global image signature for extra pair candidates: rootsift (mean RootSIFT), avit (Active Vision "
+                        "Transformer features; needs the avit package and a checkpoint), none. auto = rootsift for "
+                        "turntable cross-ring pairs, none for hand-held video.")
+    g.add_argument("--retrieval-topk", type=int, default=5, help="Retrieved pairs per frame beyond the sequential window.")
+    g.add_argument("--avit-checkpoint", default="",
+                   help=f"aViT checkpoint path or file name in the model folder (default {AVIT_DEFAULT_CHECKPOINT}, "
+                        "Apache-2.0 weights).")
+    g.add_argument("--avit-glimpses", type=int, default=4, help="Foveated glimpses per square tile (1, 4 or 9).")
     g.add_argument("--max-features", type=int, default=8192)
     g.add_argument("--match-window", type=int, default=12, help="Sequential matching window (+ exponential loop strides).")
     g.add_argument("--camera-model", choices=("SIMPLE_RADIAL", "RADIAL", "OPENCV", "FULL_OPENCV", "PINHOLE"),
@@ -155,6 +165,8 @@ def config_from_args(a: argparse.Namespace) -> PipelineConfig:
         mesh_formats=parse_formats(a.mesh_formats, ALL_MESH_FORMATS), turntable=a.turntable, bg_mask=a.bg_mask,
         bg_plate=a.bg_plate, specular_filter=not a.no_specular_filter, platter_cut_z=a.platter_cut_z,
         metric_scale=a.metric_scale, metric_unit=a.metric_unit,
+        retrieval=a.retrieval, retrieval_topk=max(1, a.retrieval_topk), avit_checkpoint=a.avit_checkpoint,
+        avit_glimpses=a.avit_glimpses if a.avit_glimpses in (1, 4, 9) else 4,
         completion_package=a.completion_package, completion_cmd=a.complete_cmd,
         completion_resolution=max(8, a.completion_resolution), completion_frames=max(0, a.completion_frames),
     )
