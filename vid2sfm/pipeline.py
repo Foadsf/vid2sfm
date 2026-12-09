@@ -95,6 +95,11 @@ class PipelineConfig:
     focal_mm: Optional[float] = None
     sensor_width_mm: Optional[float] = None
     principal_px: Optional[Tuple[float, float]] = None
+    # Scan completion (vid2sfm.completion): write the conditioning package and optionally run a completion tool.
+    completion_package: bool = False
+    completion_cmd: str = ""
+    completion_resolution: int = 128
+    completion_frames: int = 32
 
     @property
     def video_path(self) -> str:  # single-ring convenience (Studio v2 naming)
@@ -400,6 +405,14 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
     for k, why in skipped.items():
         log(f"[EXPORT] {k}: {why}")
 
+    completion_info: Dict[str, object] = {"status": "skipped", "reason": "not requested"}
+    if cfg.completion_package or cfg.completion_cmd:
+        from .completion import complete_scene
+
+        cancel.check()
+        completion_info = {"status": "done", **complete_scene(
+            store, out_dir, cfg.completion_cmd, cfg.completion_resolution, cfg.completion_frames, cancel, log)}
+
     manifest = {
         "tool": f"vid2sfm {__version__}",
         "license": "Apache-2.0",
@@ -424,6 +437,7 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         "pointclouds": pcs,
         "meshes_and_cad": meshes,
         "skipped": skipped,
+        "completion": completion_info,
     }
     mpath = out_dir / "manifest.json"
     mpath.write_text(json.dumps(manifest, indent=2, default=str), encoding="utf-8")

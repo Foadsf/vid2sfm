@@ -34,6 +34,16 @@ vid2sfm --list-devices                          # OpenCL devices and ONNX Runtim
 
 Output folder: `pointclouds/cloud.{ply,pcd,las,laz,e57,xyz}`, `meshes/model.{step,glb,gltf,obj,ply,stl,3mf,dae,off,vtk,x3d}`, `sparse/` (COLMAP binary model), `manifest.json` (input SHA-256, full config, keyframe/SfM/BA/surface reports, frame and unit, every file written and every format skipped with the reason), and `_work/` (frames, database, stage cache).
 
+## Scan completion
+
+A video never sees everything: the backs of furniture, the floor under a desk, the top of a cabinet. Learned scan completion such as [GenComplete](https://ychgoaround.github.io/projects/GenComplete/) (Chi et al., arXiv 2612.09978) fills those gaps. It conditions a TRELLIS.2 shape prior on the observed surface, on an occupied/free/unknown observation volume and optionally on posed RGB frames, and one of its input settings is a reconstruction from a few RGB frames.
+
+`--completion-package` writes exactly that conditioning to `<out>/completion/`: `scan_surface.ply`, `observation_volume.npz` (labels 0 unknown / 1 free / 2 occupied, an unsigned distance field, origin and voxel size), `frames/` with a nerfstudio-style `transforms.json`, and `package.json` describing it all. Free space comes from the SfM tracks (each camera saw each of its points, so the segment between them is empty), plus a conservative z-buffer over the dense cloud when OpenMVS produced one.
+
+`--complete-cmd "<tool> {package} {output}"` then runs a completion tool and labels every vertex of its mesh as observed, generated (in unobserved space) or conflict (in space the cameras saw as empty). The result goes to `completion/completed_provenance.ply` with a `provenance` vertex property; generated geometry is tinted magenta and conflicts red. The measured model and its exports are never modified: generated geometry is a plausible guess, not a measurement. Placeholders: `{package} {volume} {surface} {frames} {transforms} {output} {python}`; the tool writes its mesh in the package's world coordinates.
+
+GenComplete's code and weights are not released yet (December 2026) and no licence is published, so vid2sfm ships no wrapper for it; the package and the command template are the integration point once it is.
+
 ## Studio
 
 ```powershell
@@ -68,7 +78,7 @@ Every stage is cached under a content hash of its inputs and configuration.
 
 ## Verification
 
-`pytest -m "not slow"` runs 33 tests in about a minute; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
+`pytest -m "not slow"` runs 39 tests in about a minute; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
 
 - **Design-document oracles**: GRIC disambiguates turntable vs static background; pure rotation is rejected (with a positive control); RS + breathing BA converges below 0.15 px; a global-shutter model cannot explain RS data.
 - **Rolling-shutter selection**: on a hand-held-style orbit the RS model is adopted for RS-rendered data and rejected for the same scene rendered global-shutter (same noise).
@@ -82,7 +92,9 @@ Every stage is cached under a content hash of its inputs and configuration.
 - **Independent simulator** ([sim3d](https://github.com/Foadsf/sim3d), `tools/sim3d_to_vid2sfm.py` converts a run to video + ground truth): 24-frame 960 px hand-held sweep of a checkerboard room with a rolling-shutter phone camera (readout 0.2). Self-calibrated: 24/24 registered, rotation error 4.1°, focal 2.5 %, trajectory RMSE 2.7 %, median point-to-surface 0.0076 (p90 0.016). With `--focal-px` at the true value, two runs gave 3.0° / 2.5° rotation error, 2.4 % / 1.9 % trajectory RMSE and the same structure error; GLOMAP is not bit-reproducible between runs, and one earlier known-focal attempt ended without a sparse model. The repetitive checker texture is the limit here: only 46 of 210 candidate pairs survive verification. RS was rejected on this sequence (BIC worse despite an 8 % RMS gain).
 - **Phone footage** (hand-held 1080p portrait video of a cluttered room, no ground truth): 35/35 keyframes registered, 8,942 points, final RMS 0.54 px, RS model selected (9 % RMS gain), noise-adaptive cull at 1.43 px. The earlier fixed 0.6 px cull discarded 45 % of the points on this footage; the threshold is now max(`--max-reproj-error`, the 99 % point of the measured residual noise).
 
-Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), and metric accuracy on real footage (no ground truth). IREE/SPIR-V compilation from the design document is not implemented; the OpenCL kernel accepts a pre-built SPIR-V module through `HeterogeneousSharpnessScorer(spirv_path=...)`.
+- **Scan-completion package**: on a synthetic room with an occluder, the volume marks the walls occupied, the space in front free and the occluder's shadow unknown; `transforms.json` reproduces COLMAP's projection exactly; a stand-in completion tool's output is labelled observed / generated / conflict correctly, and a tool that writes nothing fails loudly. Against sim3d ground truth, 1.55 % of the true surface falls in "free" voxels at the default 128-voxel resolution (5.8 % at 32). A z-buffer over sparse points or the mesh interpolated from them raised that to 26–32 %, which is why it now runs on dense MVS points only. On the phone footage the measured mesh, fed back as if it were a completion, comes back 100 % observed. With sparse SfM alone most of the volume stays unknown (94 % on the sim3d scene); dense MVS adds much more free-space evidence.
+
+Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), and metric accuracy on real footage (no ground truth). IREE/SPIR-V compilation from the design document is not implemented; the OpenCL kernel accepts a pre-built SPIR-V module through `HeterogeneousSharpnessScorer(spirv_path=...)`.
 
 ## Deviations from the design document
 

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import math
 import os
-import shlex
 import shutil
 import sys
 from dataclasses import dataclass
@@ -35,7 +34,7 @@ from .colmap_io import (BinCamera, BinImage, BinPoint3D, LegacySQLiteDatabase, r
 from .features import HybridFeatureMatcher
 from .geometry import CAMERA_MODEL_IDS, rotmat_to_qvec
 from .gric import verify_two_view_gric_and_segment
-from .runtime import CancelToken, PipelineAborted, run_preemptible, which
+from .runtime import CancelToken, PipelineAborted, run_preemptible, split_command_template, which
 
 LogFn = Callable[[str], None]
 
@@ -509,8 +508,7 @@ def _run_adapter(algo, frames_dir, sparse_root, adapter_cmd, cancel, on_log) -> 
             f"writes a COLMAP model: --adapter-cmd \"<exe> --images {{images}} --out {{output}}\" or set {env_key}.")
     out = sparse_root / "adapter"
     out.mkdir(parents=True, exist_ok=True)
-    cmd = [part.format(images=str(frames_dir), output=str(out), python=sys.executable)
-           for part in shlex.split(template, posix=(os.name != "nt"))]
+    cmd = split_command_template(template, images=str(frames_dir), output=str(out), python=sys.executable)
     run_preemptible(cmd, cancel, on_log=on_log)
     return _pick_model_dir(sparse_root)
 

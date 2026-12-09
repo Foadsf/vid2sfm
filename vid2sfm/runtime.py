@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -87,6 +88,16 @@ def run_preemptible(
         tail = "\n".join((err or "").strip().splitlines()[-25:])
         raise RuntimeError(f"Exit {proc.returncode}: {' '.join(str_cmd)}\n{tail}")
     return out or ""
+
+
+def split_command_template(template: str, **subs: str) -> list:
+    """Split a user command template and fill {placeholders}.  On Windows shlex runs in non-POSIX mode (so
+    backslashes in paths survive) but then keeps the quotes around quoted tokens; strip them."""
+    posix = os.name != "nt"
+    parts = shlex.split(template, posix=posix)
+    if not posix:
+        parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts]
+    return [p.format(**subs) for p in parts]
 
 
 def which(*names: str) -> Optional[str]:

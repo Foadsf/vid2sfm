@@ -90,6 +90,17 @@ def build_cli() -> argparse.ArgumentParser:
     g.add_argument("--metric-scale", type=float, default=None, help="Multiply the Sim(3) model by this factor ...")
     g.add_argument("--metric-unit", default="mm", help="... and label the result with this unit.")
 
+    g = p.add_argument_group("Scan completion")
+    g.add_argument("--completion-package", action="store_true",
+                   help="Write <out>/completion: observed surface, occupied/free/unknown volume and posed frames, "
+                        "the conditioning learned scan completion (e.g. GenComplete) needs.")
+    g.add_argument("--complete-cmd", default="",
+                   help="Completion tool command template (implies --completion-package); placeholders {package} "
+                        "{volume} {surface} {frames} {transforms} {output} {python}. Its mesh is labelled per vertex "
+                        "as observed / generated / conflict; the measured model is not changed.")
+    g.add_argument("--completion-resolution", type=int, default=128, help="Voxels along the longest scene axis.")
+    g.add_argument("--completion-frames", type=int, default=32, help="Posed keyframes in the package (0 = all).")
+
     g = p.add_argument_group("Turntable")
     g.add_argument("--turntable", action="store_true",
                    help="Turntable mode: shared intrinsics, locked breathing, circular pairs, masks, +Z axis frame.")
@@ -144,6 +155,8 @@ def config_from_args(a: argparse.Namespace) -> PipelineConfig:
         mesh_formats=parse_formats(a.mesh_formats, ALL_MESH_FORMATS), turntable=a.turntable, bg_mask=a.bg_mask,
         bg_plate=a.bg_plate, specular_filter=not a.no_specular_filter, platter_cut_z=a.platter_cut_z,
         metric_scale=a.metric_scale, metric_unit=a.metric_unit,
+        completion_package=a.completion_package, completion_cmd=a.complete_cmd,
+        completion_resolution=max(8, a.completion_resolution), completion_frames=max(0, a.completion_frames),
     )
 
 
