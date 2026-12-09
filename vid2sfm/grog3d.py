@@ -30,7 +30,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .completion import label_and_write, load_mesh, sample_mesh_surface, write_completion_package
+from .completion import (MIN_SURFACE_AGREEMENT, label_and_write, load_mesh, sample_mesh_surface,
+                         write_completion_package)
 from .geometry import params_to_full, qvec_to_rotmat
 from .runtime import CancelToken, run_preemptible, split_command_template
 from .scene import MutableSceneStore
@@ -229,29 +230,61 @@ def build_command(template: str, images: Sequence[Path], subs: Dict[str, str]) -
 
 def run_grog3d(store: MutableSceneStore, out_dir: Path, template: str = GROG3D_DEFAULT_CMD, n_views: int = 4,
                reference: str = "", allow_noncommercial: bool = False, resolution: int = 128, n_frames: int = 32,
-               min_inlier_fraction: float = 0.5, cancel: Optional[CancelToken] = None,
+               min_inlier_fraction: float = MIN_SURFACE_AGREEMENT, cancel: Optional[CancelToken] = None,
                log: Optional[LogFn] = None) -> Dict[str, object]:
     """Write the completion package, run Grog3D on chosen views, register its mesh to the SfM frame and label
     it.  The measured model is never modified."""
     blocked = licence_check(allow_noncommercial)
     if blocked:
         raise PermissionError(blocked)
-    say = log or (lambda _m: None)
-    pkg, vol, surf = write_completion_package(store, out_dir, resolution, n_frames, log)
-    work = pkg / "grog3d"
-    ids = select_views(store, n_views, reference)
-    views = write_views(store, ids, work / "views")
+    views = prepare_grog3d(store, out_dir, n_views, reference, log)
+    work = Path(out_dir) / "completion" / "grog3d"
     out = work / "output"
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    ref = store.images[ids[0]]
-    say(f"[GROG3D] {len(ids)} views, reference {ref.name}: " + ", ".join(store.images[i].name for i in ids))
-    subs = {"output": str(out), "views": str(work / "views"), "package": str(pkg), "python": sys.executable}
+    subs = {"output": str(out), "views": str(work / "views"), "package": str(work.parent), "python": sys.executable}
     run_preemptible(build_command(template, views, subs), cancel, on_log=log)
     mesh_path = _find_grog3d_mesh(out)
     if mesh_path is None:
         raise RuntimeError(f"Grog3D wrote no mesh into {out}")
+    return import_grog3d(store, out_dir, mesh_path, resolution, n_frames, min_inlier_fraction, log)
+
+
+def prepare_grog3d(store: MutableSceneStore, out_dir: Path, n_views: int = 4, reference: str = "",
+                   log: Optional[LogFn] = None) -> List[Path]:
+    """Choose and undistort the views into <out>/completion/grog3d/views and record them in views.json.  For a
+    Grog3D run elsewhere (a Colab or cluster GPU): copy the views there, run Grog3D on them in file-name order,
+    then bring single_repaired.ply back to `import_grog3d`."""
+    work = Path(out_dir) / "completion" / "grog3d"
+    ids = select_views(store, n_views, reference)
+    views = write_views(store, ids, work / "views")
+    doc = {"reference": store.images[ids[0]].name, "image_ids": [int(i) for i in ids],
+           "names": [store.images[i].name for i in ids], "files": [p.name for p in views],
+           "order": "reference first; pass the files to grog3d in this order"}
+    (work / "views.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    if log:
+        log(f"[GROG3D] {len(ids)} views, reference {doc['reference']}: " + ", ".join(doc["names"]))
+    return views
+
+
+def import_grog3d(store: MutableSceneStore, out_dir: Path, mesh_path: Path, resolution: int = 128,
+                  n_frames: int = 32, min_inlier_fraction: float = MIN_SURFACE_AGREEMENT,
+                  log: Optional[LogFn] = None) -> Dict[str, object]:
+    """Register a Grog3D mesh made from the views `prepare_grog3d` chose, and label its provenance."""
+    say = log or (lambda _m: None)
+    work = Path(out_dir) / "completion" / "grog3d"
+    vj = work / "views.json"
+    if not vj.is_file():
+        raise FileNotFoundError(f"{vj} is missing: run prepare first, so the reference view is known")
+    ref_name = json.loads(vj.read_text(encoding="utf-8"))["reference"]
+    ids = [i for i, im in store.images.items() if im.name == ref_name]
+    if not ids:
+        raise ValueError(f"reference view {ref_name} is not in this reconstruction")
+    ids += [int(i) for i in json.loads(vj.read_text(encoding="utf-8"))["image_ids"] if int(i) != ids[0]]
+    ref = store.images[ids[0]]
+    pkg, vol, surf = write_completion_package(store, out_dir, resolution, n_frames, log)
+    mesh_path = Path(mesh_path)
     v, f, rgb = load_mesh(mesh_path)
 
     Rw = qvec_to_rotmat(ref.qvec)
@@ -263,7 +296,8 @@ def run_grog3d(store: MutableSceneStore, out_dir: Path, template: str = GROG3D_D
     c2w = np.eye(4)
     c2w[:3, :3], c2w[:3, 3] = Rw.T, -Rw.T @ tw
     to_world = c2w @ T
-    info: Dict[str, object] = {"views": [store.images[i].name for i in ids], "reference": ref.name,
+    info: Dict[str, object] = {"views": [store.images[i].name for i in ids if i in store.images],
+                               "reference": ref.name,
                                "tool_output": str(mesh_path), "registration": fit,
                                "grog3d_to_world": to_world.tolist(), "weights_licence": GROG3D_WEIGHT_LICENCE}
     accepted = bool(fit.get("scale")) and float(fit.get("inlier_fraction", 0.0)) >= min_inlier_fraction
@@ -280,12 +314,75 @@ def run_grog3d(store: MutableSceneStore, out_dir: Path, template: str = GROG3D_D
         f"{100 * fit['inlier_fraction']:.1f}% of SfM points on the mesh")
     vw = v @ to_world[:3, :3].T + to_world[:3, 3]
     stats = label_and_write(vw, f, rgb, surf, vol, work / "completed_provenance.ply", None, log)
-    glb = sorted(out.rglob("*.glb"))
+    glb = sorted(mesh_path.parent.rglob("*.glb"))
     if glb:
         info["textured_glb_note"] = (f"{glb[0].name} stays in Grog3D's frame; apply grog3d_to_world from "
                                      "registration.json to place it")
     return {"status": "done", **info, **stats}
 
 
+def load_output_store(out_dir: Path) -> MutableSceneStore:
+    """The scene of a finished vid2sfm output folder: COLMAP model, keyframes, measured mesh, dense points."""
+    from .colmap_io import read_colmap_binary_model
+    from .export import read_ply_mesh
+
+    out = Path(out_dir).expanduser().resolve()
+    cams, ims, pts = read_colmap_binary_model(out / "sparse")
+    store = MutableSceneStore.from_model(cams, ims, pts, out / "_work" / "keyframes")
+    mf = out / "manifest.json"
+    manifest = json.loads(mf.read_text(encoding="utf-8")) if mf.is_file() else {}
+    store.unit_name = str(manifest.get("unit", "Sim(3)"))
+    store.up_axis = str((manifest.get("frame") or {}).get("up_axis", "-Y"))
+    if (out / "meshes" / "model.ply").is_file():
+        store.mesh_vertices, store.mesh_faces, store.mesh_colors = read_ply_mesh(out / "meshes" / "model.ply")
+    n_dense = int((manifest.get("surface") or {}).get("dense_points", 0) or 0)
+    if n_dense:
+        for p in sorted((out / "pointclouds").glob("*.ply")):
+            v, _f, c = read_ply_mesh(p)
+            if len(v) == n_dense:
+                store.dense_points = v
+                store.dense_colors = (np.asarray(c) * 255).astype(np.uint8) if len(c) == len(v) else \
+                    np.full((len(v), 3), 180, np.uint8)
+                break
+    return store
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    import argparse
+    import zipfile
+
+    p = argparse.ArgumentParser(prog="python -m vid2sfm.grog3d",
+                                description="Grog3D on a GPU elsewhere: prepare the views here, run Grog3D there, "
+                                            "import its mesh here.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    pp = sub.add_parser("prepare", help="choose and undistort views; write views/, views.json and views.zip")
+    pp.add_argument("output", help="a finished vid2sfm output folder")
+    pp.add_argument("--views", type=int, default=4)
+    pp.add_argument("--reference", default="")
+    pi = sub.add_parser("import", help="register Grog3D's mesh to the SfM frame and label its provenance")
+    pi.add_argument("output", help="the same vid2sfm output folder")
+    pi.add_argument("mesh", help="single_repaired.ply (or single.ply) from Grog3D")
+    pi.add_argument("--resolution", type=int, default=128)
+    pi.add_argument("--min-inliers", type=float, default=MIN_SURFACE_AGREEMENT)
+    a = p.parse_args(argv)
+    store = load_output_store(Path(a.output))
+    if a.cmd == "prepare":
+        views = prepare_grog3d(store, Path(a.output), a.views, a.reference, log=print)
+        zpath = views[0].parent.parent / "views.zip"
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+            for v in views:
+                z.write(v, v.name)
+            z.write(views[0].parent.parent / "views.json", "views.json")
+        print(f"[GROG3D] {zpath}  (weights: {GROG3D_WEIGHT_LICENCE})")
+        return 0
+    res = import_grog3d(store, Path(a.output), Path(a.mesh), a.resolution, 0, a.min_inliers, log=print)
+    print(json.dumps({k: v for k, v in res.items() if k != "grog3d_to_world"}, indent=1, default=str))
+    return 0 if res["status"] == "done" else 2
+
+
 __all__: Sequence[str] = ("GROG3D_DEFAULT_CMD", "GROG3D_WEIGHT_LICENCE", "licence_check", "select_views",
-                          "write_views", "umeyama", "initial_scale", "register_mesh", "build_command", "run_grog3d")
+                          "write_views", "umeyama", "initial_scale", "register_mesh", "build_command", "run_grog3d",
+                          "prepare_grog3d", "import_grog3d", "load_output_store", "main")
+
+if __name__ == "__main__":
+    raise SystemExit(main())

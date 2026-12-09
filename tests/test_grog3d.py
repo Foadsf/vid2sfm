@@ -118,6 +118,29 @@ def test_grog3d_mesh_is_registered_to_the_sfm_frame_and_labelled(posed, tmp_path
     assert not (tmp_path / "out" / "meshes").exists()     # the measured model is untouched
 
 
+def test_prepare_then_import_matches_the_one_shot_run(posed, tmp_path):
+    """The split used for a remote GPU: prepare here, run Grog3D elsewhere, import here."""
+    import subprocess
+
+    from vid2sfm.grog3d import import_grog3d, prepare_grog3d
+
+    store, cmd, V, n0, _ = posed
+    out = tmp_path / "out"
+    with pytest.raises(FileNotFoundError, match="prepare"):
+        import_grog3d(store, out, tmp_path / "nothing.ply", resolution=48, n_frames=0)
+    views = prepare_grog3d(store, out, 4)
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    tool = cmd.split('"')[3]
+    gt = cmd.split('"')[-2]
+    subprocess.run([sys.executable, tool, *map(str, views), "--out", str(remote), "--gt", gt], check=True)
+    res = import_grog3d(store, out, remote / "single_repaired.ply", resolution=48, n_frames=0)
+    assert res["status"] == "done"
+    assert res["registration"]["scale"] == pytest.approx(1 / K_UNITS, rel=0.01)
+    rec = _read_provenance_ply(Path(res["labelled_mesh"]))
+    assert list(rec["p"][n0:]) == [GENERATED] * 3 + [CONFLICT] * 3
+
+
 def test_unrelated_mesh_is_rejected_not_labelled(posed, tmp_path):
     store, cmd, _, _, write = posed
     write("sphere")

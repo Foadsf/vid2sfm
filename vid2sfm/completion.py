@@ -47,6 +47,8 @@ PROVENANCE_LEGEND = {OBSERVED: "observed (within tolerance of the measured surfa
                      GENERATED: "generated in unobserved space",
                      CONFLICT: "generated in space the cameras saw as empty"}
 MESH_SUFFIXES = (".ply", ".obj", ".off", ".glb", ".gltf", ".stl")
+# An external mesh is accepted only if at least this fraction of SfM points lies within two voxels of it.
+MIN_SURFACE_AGREEMENT = 0.5
 
 LogFn = Callable[[str], None]
 

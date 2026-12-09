@@ -84,6 +84,44 @@ GenComplete's code and weights are not released yet (December 2026) and no licen
 2. **Registration**: the reference camera's SfM pose fixes rotation and origin. The scale is the median depth ratio of SfM points along the reference view's rays, and a trimmed Sim(3) ICP refines the result. The run is rejected, and nothing labelled, unless at least half the SfM points lie within two voxels of the mesh.
 3. **Provenance**: the registered mesh is labelled observed / generated / conflict against the observation volume, as above, and written to `completion/grog3d/completed_provenance.ply`. `registration.json` records the views, the fit and the 4×4 `grog3d_to_world` transform. A textured GLB stays in Grog3D's frame; apply that matrix to place it.
 
+On a laptop, run Grog3D on a rented GPU instead, in three steps:
+
+```powershell
+python -m vid2sfm.grog3d prepare <output>          # writes completion/grog3d/views.zip (views + views.json)
+# on a Linux GPU VM with >= 40 GB (Colab A100/H100, a cluster node):
+#   python tools/grog3d_remote.py views.zip --work /content/grog3d   ->  grog3d_out.zip
+python -m vid2sfm.grog3d import <output> <single_repaired.ply>
+```
+
+`tools/grog3d_remote.py` builds a Python 3.12 environment with uv and installs the prebuilt wheels and pinned requirements from Grog3D's Hugging Face Space. The wheels carry sm_80, sm_86, sm_89, sm_90 and sm_120 code, so A100, L40S, H100 and Blackwell GPUs all work. It then downloads the weights (texture parts only with `--texture`), runs Grog3D, and zips the meshes with a report of the GPU, timings and memory.
+
+### SDFleap meshing
+
+[SDFleap](https://github.com/ilia-chelak/SDFleap) (Chelak et al., arXiv 2612.08739) turns a COLMAP scan into a sharp mesh. It fuses Depth Anything 3 depth maps, carves the free space, runs envelope Poisson, then refines a neural SDF photometrically. Its own front end re-runs COLMAP from the raw photos. `python -m vid2sfm.sdfleap export <output>` hands it vid2sfm's model instead: keyframe-gated, motion-segmented, rolling-shutter-aware, optionally with known intrinsics. The result is the scan layout SDFleap reads, in `sdfleap/scan/`:
+
+- text COLMAP model with one shared PINHOLE camera, as SDFleap requires;
+- frames undistorted by pycolmap;
+- frames whose intrinsics still differ (focal breathing) resampled to a common camera with the exact homography K·Kᵢ⁻¹, and their observations moved with them;
+- in turntable mode, the object masks undistorted into the alpha channel, which SDFleap's `object_masked.json` uses for bounds and culling.
+
+`scan.json` names the config (`object_masked`, `object_womask` or `large`) and the `reconstruct.py` command. SDFleap needs Linux or WSL2, CUDA 12.8 and about 24 GB of GPU memory, so this laptop's GPU is too small and a Colab A100 is the practical route. Its code is under NVIDIA's non-commercial instant-ngp licence.
+
+`python -m vid2sfm.sdfleap import <output> <mesh.ply>` accepts the mesh only if at least half the SfM points lie within two voxels of it, so a mesh in the wrong frame is rejected. Poisson closes the surface everywhere, including space no camera saw. Each vertex is therefore labelled observed / generated / conflict against the observation volume (`sdfleap/mesh_provenance.ply`).
+
+### GaussianDiT
+
+[GaussianDiT](https://github.com/GaussianDiT/GaussianDiT) (Yang et al., arXiv 2612.02454; MIT code) generates and completes indoor 3D Gaussian scenes. A VAE encodes a scene into one latent per 32 cm cell of a fixed metric lattice, and a rectified-flow transformer denoises one token per 64 cm block while holding "known" tokens fixed. Its own tools offer only two synthetic masks, a half-plane and a box. `python -m vid2sfm.gaussiandit export <output>` writes what a real scan needs, to `completion/gaussiandit/`:
+
+- `scene.ply`: the observed scene as a degree-0 3DGS PLY, in GaussianDiT's evaluation frame (metres, z up, xy centred, floor at z = −1.28 m). It uses the Brush/OpenSplat splats when present, otherwise the measured surface as small isotropic Gaussians.
+  - **Gravity**: the direction perpendicular to every camera's x axis. Hand-held capture keeps the image level while the phone pitches, so the mean "image up" would tilt with the pitch.
+  - **Floor**: the lowest well-populated height band along gravity, not the largest one, which is usually a desk.
+  - **Scale**: from a metric reconstruction, `--metres-per-unit`, or `--camera-height` (an assumed phone height above the floor).
+  - **Frame**: GaussianDiT's own translation rule is applied first, so its store conversion leaves the coordinates unchanged.
+- `cells.npz`: the observation volume resampled onto the 32 cm lattice (unknown / free / occupied fractions per cell). After `tokenize()`, `known_token_mask(tok["blocks"], scene.lo, tok["phase"], cells["cells32"], cells["unknown"])` is the sampler's `batch["known"]`. Observed blocks stay as scanned, and seen-through empty blocks stay empty, so the generator fills only space no camera saw.
+- `transform.json`: the similarity back to the SfM frame. `python -m vid2sfm.gaussiandit import <output> <completed.ply>` maps the completed splats back and adds a `provenance` property per Gaussian: observed, generated, or conflict.
+
+Status in December 2026: the weights are announced for the end of December. The public repository also cannot encode a scene yet: `vae/codec.py` imports `gaussiandit.data`, which was never committed, because the `.gitignore` rule `data/` also matches `src/gaussiandit/data/`. The export, the mask arithmetic and the import are tested against GaussianDiT's documented lattice and `tokenize` layout, not against the model.
+
 `--grog3d-cmd` defaults to `grog3d {images} --out {output}`. `{images}` expands to one argument per view, reference first. Grog3D needs Linux and an 80 GB GPU, so on a laptop the template would wrap a remote call that leaves `single_repaired.ply` in `{output}`. `--grog3d-views` (default 4, as in Grog3D's examples) and `--grog3d-reference <keyframe>` override the view choice. The weights (and the bundled VGGT-Ω) are under the FAIR Noncommercial Research License. In December 2026 the GitHub repository linked from the model card returned 404, so Grog3D's own CLI flags beyond its model card are unverified.
 
 ## Studio
@@ -120,7 +158,7 @@ Every stage is cached under a content hash of its inputs and configuration.
 
 ## Verification
 
-`pytest -m "not slow"` runs 60 tests in about two minutes; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
+`pytest -m "not slow"` runs 70 tests in about two minutes; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
 
 - **Design-document oracles**: GRIC disambiguates turntable vs static background; pure rotation is rejected (with a positive control); RS + breathing BA converges below 0.15 px; a global-shutter model cannot explain RS data.
 - **Rolling-shutter selection**: on a hand-held-style orbit the RS model is adopted for RS-rendered data and rejected for the same scene rendered global-shutter (same noise).
@@ -136,8 +174,11 @@ Every stage is cached under a content hash of its inputs and configuration.
 
 - **Scan-completion package**: on a synthetic room with an occluder, the volume marks the walls occupied, the space in front free and the occluder's shadow unknown; `transforms.json` reproduces COLMAP's projection exactly; a stand-in completion tool's output is labelled observed / generated / conflict correctly, and a tool that writes nothing fails loudly. Against sim3d ground truth, 1.55 % of the true surface falls in "free" voxels at the default 128-voxel resolution (5.8 % at 32). A z-buffer over sparse points or the mesh interpolated from them raised that to 26–32 %, which is why it now runs on dense MVS points only. On the phone footage the measured mesh, fed back as if it were a completion, comes back 100 % observed. With sparse SfM alone most of the volume stays unknown (94 % on the sim3d scene); dense MVS adds much more free-space evidence.
 - **Grog3D adapter**: a stand-in writes the true scene the way Grog3D would: in the reference camera's frame, at 0.37 of the scale, tilted 0.7°, plus a generated patch in the occluder's shadow and one in seen-through space. The adapter recovers the scale within 1 % and the tilt within 0.15°, puts every vertex back within 1 % of its world position, and labels the three parts observed, generated and conflict. An unrelated mesh is rejected. Two deliberately broken versions (rotation direction swapped, ICP removed) both fail the test. On the phone footage, with the measured office mesh returned as a stand-in (scale 0.37, 1° tilt), the adapter recovers scale 2.704 against 2.703 and a 1.04° tilt, with 93 % of 8,942 SfM points on the mesh, in 15 s.
+- **Grog3D itself** (Colab A100 80 GB, four office views): setup 34 s, weights 49 s, Grog3D 185 s, a 1.62 M-face mesh (998 k after repair). The import accepted it at scale 14.8 with 76 % of SfM points within two voxels, but ICP needed a 9.4° rotation. Projected into the keyframes, the fit is coarse: the desk and paper line up in the reference view, while the monitor is visibly tilted in another view. Grog3D's four-view geometry does not match the SfM model under one similarity, so its 15 % observed / 81 % generated / 4 % conflict split is partly a registration artefact.
+- **GaussianDiT export**: on the synthetic room, floor, gravity and scale are recovered (floor at −1.28 m within 2 cm, scale within 0.1 %, up within 1°). The token mask matches GaussianDiT's `tokenize` layout for both phases. Completed splats return to the SfM frame labelled observed / generated / conflict. On the office clip, the floor is 1.2° from camera gravity, and with an assumed 1.5 m camera height the desks come out 0.70 m high.
+- **SDFleap scan**: two focal lengths merge into one PINHOLE camera with observations moved exactly. The exported text model reprojects its own points to within 1e-3 px. Turntable masks arrive as alpha. A mesh in another frame is rejected on import, and a patch in unseen space is labelled generated. Two deliberately broken versions (homography dropped, gate removed) both fail the tests.
 
-Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), Grog3D itself (needs an 80 GB Linux GPU; its code repository was not reachable), and metric accuracy on real footage (no ground truth). IREE compilation from the design document is not implemented; SPIR-V is hand-assembled instead (see Compute). Not tested here: AMD, Apple and ARM OpenCL drivers, and ONNX Runtime GPU providers (only the CPU provider is installed).
+Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), SDFleap and GaussianDiT themselves (SDFleap needs a 24 GB Linux GPU; GaussianDiT's weights are unreleased), a tighter-than-similarity fit of Grog3D meshes, and metric accuracy on real footage (no ground truth). IREE compilation from the design document is not implemented; SPIR-V is hand-assembled instead (see Compute). Not tested here: AMD, Apple and ARM OpenCL drivers, and ONNX Runtime GPU providers (only the CPU provider is installed).
 
 ## Deviations from the design document
 
