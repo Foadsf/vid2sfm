@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Reconstruction outputs and scratch renders
+_work/
+*.mp4
+*.mov
+*.png
+*.jpg
+!docs/**/*.png
+out*/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

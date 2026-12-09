@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vid2sfm"
+version = "1.0.0"
+description = "Monocular video to metric 3D: keyframe gate, GRIC-verified SfM, rolling-shutter BA, dense surfaces and universal point-cloud / mesh / CAD export, with an MVVM desktop studio."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+keywords = ["structure-from-motion", "photogrammetry", "colmap", "glomap", "rolling-shutter", "bundle-adjustment",
+            "point-cloud", "step", "turntable", "3d-reconstruction"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Image Processing",
+  "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "opencv-python-headless>=4.8",   # includes cv2.aruco and USAC/MAGSAC++
+  "pycolmap>=4.0",                 # COLMAP 4 incremental + GLOMAP global mapping, Poisson, undistortion
+  "trimesh>=4.0",
+  "plyfile>=1.0",
+  "laspy[lazrs]>=2.5",
+  "pye57>=0.4",
+  "meshio>=5.3",
+  "pycollada>=0.8",
+  "lxml>=4.9",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.6", "PyOpenGL>=3.1.7"]
+opencl = ["pyopencl>=2023.1"]
+onnx = ["onnxruntime>=1.17"]           # or onnxruntime-directml / onnxruntime-openvino / onnxruntime-rocm
+step = ["cadquery-ocp>=7.7"]           # AP242 tessellated STEP via OpenCascade; a native AP214 writer is built in
+test = ["pytest>=8"]
+all = ["vid2sfm[gui,opencl,onnx,step,test]"]
+
+[project.scripts]
+vid2sfm = "vid2sfm.cli:main"
+
+[project.gui-scripts]
+vid2sfm-studio = "vid2sfm.studio:main"
+
+[tool.setuptools.packages.find]
+include = ["vid2sfm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: end-to-end runs on synthetic video (minutes)", "gui: needs a display / OpenGL context"]
+
+[tool.ruff]
+line-length = 120

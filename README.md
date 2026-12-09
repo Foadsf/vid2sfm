@@ -1,0 +1,96 @@
+# vid2sfm
+
+Monocular video → metric-ready 3D. A keyframe gate (sharpness + GRIC parallax), GRIC/MAGSAC++-verified view graphs, COLMAP 4 / GLOMAP structure-from-motion, a rolling-shutter + focus-breathing bundle adjustment that is only adopted when the data supports it, surface meshing, and export to every common point-cloud, mesh and CAD format at full precision. A turntable mode handles object-on-platter captures (masks, circular pairs, +Z platter frame, ArUco metric scale). **Vid2SfM Studio** is an MVVM PySide6/OpenGL desktop front end for the same engine.
+
+Apache-2.0. Cross-platform (Windows, Linux, macOS), vendor-neutral acceleration first: OpenCL for the sharpness kernel, ONNX Runtime with DirectML/OpenVINO/ROCm/CoreML ahead of CUDA, OpenGL 3.3 core for the viewer.
+
+## Install
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -e ".[all]"
+```
+
+`[all]` = `gui` (PySide6, PyOpenGL), `opencl` (pyopencl), `onnx` (onnxruntime), `step` (cadquery-ocp for AP242 STEP), `test`. The core needs only NumPy, SciPy, OpenCV, pycolmap ≥ 4 and the format libraries. `ffmpeg`/`ffprobe` on `PATH` enable 16-bit lossless frame extraction; without them OpenCV decodes 8-bit frames.
+
+Optional external engines are found on `PATH`: OpenMVS (`DensifyPointCloud`, `ReconstructMesh`, `RefineMesh`, `TextureMesh`) for dense surfaces, Brush or OpenSplat for 3D Gaussian splats, `glomap`/`colmap`, OpenMVG and AliceVision binaries.
+
+## Command line
+
+```powershell
+vid2sfm walkaround.mp4                         # -> walkaround_3d\
+vid2sfm part.mp4 -o out --mesh-formats step,stl,glb --pc-formats e57,laz
+vid2sfm spin_low.mp4 spin_high.mp4 --turntable  # two elevation rings
+vid2sfm spin.mp4 --turntable --focal-px 1452    # known intrinsics (pixels at the video's resolution)
+vid2sfm walk.mp4 --focal-mm 4.3 --sensor-width-mm 5.6   # same, from the lens and the sensor's long side
+vid2sfm --generate-turntable-mat mat.svg        # printable A4 ArUco mat (print at 100 %)
+vid2sfm --list-algos                            # engines, SPDX licences, availability
+vid2sfm --list-devices                          # OpenCL devices and ONNX Runtime providers
+```
+
+`vid2sfm --help` documents every option. Useful ones: `--sfm-algo` (default `glomap`), `--readout-fraction` (rolling-shutter readout as a fraction of the frame time, 0 = global shutter), `--breathing auto|on|off`, `--mesher auto|openmvs|poisson|alpha|none`, `--metric-scale` / `--metric-unit`, `--json-progress` for machine-readable progress, `--force` to ignore the stage cache. Ctrl+C aborts cleanly and kills child process trees.
+
+**Known intrinsics.** `--focal-px` (or `--focal-mm` with `--sensor-width-mm`, plus optional `--principal-point CX,CY`) writes the camera into COLMAP's database as a focal prior, keeps the focal fixed in COLMAP and GLOMAP mapping, and turns `--breathing auto` off (a known focal is a fixed-focus claim; `--breathing on` still overrides). Distortion is still estimated. Use it whenever the video alone cannot determine the focal length, above all for a single-ring turntable without the ArUco mat: on the synthetic turntable it cuts the rotation error from 8.1° to 0.006° and the structure error 350-fold. External `glomap`/OpenMVG/AliceVision binaries receive the prior in the database but cannot be told to hold it; the log says so. Exit codes: 0 ok, 1 error, 3 licence gate, 130 aborted.
+
+Output folder: `pointclouds/cloud.{ply,pcd,las,laz,e57,xyz}`, `meshes/model.{step,glb,gltf,obj,ply,stl,3mf,dae,off,vtk,x3d}`, `sparse/` (COLMAP binary model), `manifest.json` (input SHA-256, full config, keyframe/SfM/BA/surface reports, frame and unit, every file written and every format skipped with the reason), and `_work/` (frames, database, stage cache).
+
+## Studio
+
+```powershell
+vid2sfm-studio                 # or: python -m vid2sfm.studio --demo
+```
+
+Drag a video anywhere (Shift+drop adds a turntable elevation ring), pick a workflow preset, press **Reconstruct**. The viewport has six shading modes (CAD lit + wireframe, PBR metal, normals, curvature heat-map, X-ray, points), camera frustums, a clip plane, a floor grid, an axis gizmo and a scale bar. Click a frustum or a point in the keyframe-telemetry chart to inspect that camera. **Measure** (M) picks two surface points; entering their true length converts the up-to-scale Sim(3) model to millimetres and re-exports every file. The turntable card previews masks, prints the calibration mat, and aligns the model to the +Z platter frame with an optional platter trim. `--model <output folder>` reopens a finished reconstruction.
+
+Automation: `--control NAME` (or `$VID2SFM_STUDIO_CONTROL`) opens a local JSON control channel (one request per line: `state`, `open_model`, `set`, `select_camera`, `frame`, `view`, `grab`, `show`, `quit`; every reply carries the resulting state). The OpenGL viewport is opaque to UI Automation, so this is how test harnesses and desktop drivers drive and read back the Studio. It is off unless named.
+
+Layering: `model.py` (and everything below it) imports no Qt; `viewmodel.py` imports only `PySide6.QtCore`, so presets, the licence gate, picking and calibration are testable headless; `studio.py` is the only widget/OpenGL code. A test enforces this.
+
+## Pipeline
+
+1. **Keyframe gate**: frames sampled at `--fps-cap`, the sharpest of each window (Tenengrad, OpenCL kernel with fp64 accumulation when available), then a GRIC test against the last keyframe (Torr: F vs H with λ₁ = ln r, λ₂ = ln rn, λ₃ = 2). Frames explained by a homography (pure rotation, planar) are rejected; a keyframe is forced after `--max-gap` rejections.
+2. **View graph + SfM**: RootSIFT (or an ONNX matcher) on sequential + loop-closure pairs, MAGSAC++ two-motion segmentation (turntable object vs static room, or static scene vs moving clutter), COLMAP geometric verification, then GLOMAP global mapping or COLMAP incremental mapping via pycolmap.
+3. **Rolling-shutter / breathing BA**: robust least squares (graduated Cauchy → cull → L2 polish) with a global-shutter stage and a rolling-shutter stage; the RS model is kept only if it lowers BIC *and* improves RMS by ≥ 5 %.
+4. **Surface**: OpenMVS when installed, otherwise screened Poisson (pycolmap) or a vectorised alpha complex with Taubin smoothing and per-vertex curvature; optional 3D Gaussian splats (Brush/OpenSplat).
+5. **Export**: every requested format is written or reported as skipped with the reason.
+
+Every stage is cached under a content hash of its inputs and configuration.
+
+### Engines
+
+| Engine | Licence | Status in this release |
+|---|---|---|
+| GLOMAP (global), COLMAP (incremental) | BSD-3-Clause | Native via pycolmap 4; verified end to end |
+| OpenMVG, AliceVision | MPL-2.0 | Binary drivers implemented; not exercised here (binaries absent) |
+| VGGT | BSD-3-Clause code | Python-package driver implemented; not exercised (package absent) |
+| ORB-SLAM3, VGGSfM, GLUE-MAP, MP-SfM, DPV-SLAM | various | Adapter contract: `--adapter-cmd "... {images} {output}"` or `VID2SFM_ADAPTER_<ALGO>`; the adapter must write a COLMAP model |
+| MegaSaM, MASt3R | non-commercial weights | Blocked unless `--allow-noncommercial-weights` |
+
+## Verification
+
+`pytest -m "not slow"` runs 33 tests in about a minute; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
+
+- **Design-document oracles**: GRIC disambiguates turntable vs static background; pure rotation is rejected (with a positive control); RS + breathing BA converges below 0.15 px; a global-shutter model cannot explain RS data.
+- **Rolling-shutter selection**: on a hand-held-style orbit the RS model is adopted for RS-rendered data and rejected for the same scene rendered global-shutter (same noise).
+- **Exports**: each format is read back by an independent library. PLY and E57 keep float64 exactly, LAS/LAZ round-trip within 1 µm at UTM-scale coordinates, all mesh formats keep every face, STEP (OCP AP242) reads back in OpenCascade with every triangle, and the native AP214 writer emits one face per triangle.
+- **Turntable**: ArUco calibration from rendered mat views recovers focal length within 2 % and camera centres within 3 mm at 330 mm stand-off; clean-plate masks reach IoU > 0.85; auto-temporal masks keep ≥ 95 % of the object and reject the static room; canonicalisation puts the axis on +Z through the origin.
+- **Studio**: layering check, licence gate, presets, demo picking/measurement/calibration, and an OpenGL render of all six shading modes.
+- **End to end** (`tools/make_synthetic_video.py` → CLI → `tools/evaluate_against_gt.py`), 6 s 1280×720 orbit video, 12 keyframes: 12/12 registered, rotation error 0.25° median (0.38° max), trajectory RMSE 0.24 % of its extent, focal error 0.03 %, median point-to-surface error 0.016 scene units; 17 files exported with nothing skipped; 2 min 23 s on a laptop (NVIDIA RTX A2000, OpenCL keyframe scoring).
+
+- **Turntable end to end**: 8 s rendered turntable (static textured room, rotating object on a textured platter, no ArUco mat): 16 keyframes, 16/16 registered, axis-circle residual 0.0001, canonical +Z frame, 17 files. Camera centres match ground truth to 0.006 % of the orbit, but focal length is 4–5 % off and every camera carries the same 6–8° tilt. Re-running bundle adjustment with the true focal gives 0.02° and a 350× smaller structure error at *identical* reprojection cost: single-axis circular motion is a critical motion for self-calibration. The pipeline now warns and records `frame.focal_observability` in the manifest; use the printed ArUco mat, a second elevation ring, or known intrinsics for metrology. With `--focal-px` at the true value: 16/16 registered, rotation error 0.006°, median structure error 0.0006 (p90 0.012), and the manifest reads `fixed: known focal 1152.00 px`.
+
+- **Independent simulator** ([sim3d](https://github.com/Foadsf/sim3d), `tools/sim3d_to_vid2sfm.py` converts a run to video + ground truth): 24-frame 960 px hand-held sweep of a checkerboard room with a rolling-shutter phone camera (readout 0.2). Self-calibrated: 24/24 registered, rotation error 4.1°, focal 2.5 %, trajectory RMSE 2.7 %, median point-to-surface 0.0076 (p90 0.016). With `--focal-px` at the true value, two runs gave 3.0° / 2.5° rotation error, 2.4 % / 1.9 % trajectory RMSE and the same structure error; GLOMAP is not bit-reproducible between runs, and one earlier known-focal attempt ended without a sparse model. The repetitive checker texture is the limit here: only 46 of 210 candidate pairs survive verification. RS was rejected on this sequence (BIC worse despite an 8 % RMS gain).
+- **Phone footage** (hand-held 1080p portrait video of a cluttered room, no ground truth): 35/35 keyframes registered, 8,942 points, final RMS 0.54 px, RS model selected (9 % RMS gain), noise-adaptive cull at 1.43 px. The earlier fixed 0.6 px cull discarded 45 % of the points on this footage; the threshold is now max(`--max-reproj-error`, the 99 % point of the measured residual noise).
+
+Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), and metric accuracy on real footage (no ground truth). IREE/SPIR-V compilation from the design document is not implemented; the OpenCL kernel accepts a pre-built SPIR-V module through `HeterogeneousSharpnessScorer(spirv_path=...)`.
+
+## Deviations from the design document
+
+- **STEP**: `write.step.tessellated = 1` writes a file with zero faces for surface-less triangulated faces; mode 2 ("OnNoBRep") is used. OCCT also registers these parameters only when the first `STEPControl_Writer` exists, so the writer is created before they are set (otherwise the first export in a process is silently empty).
+- **Rolling-shutter BA**: applying RS terms unconditionally degraded accuracy on global-shutter footage in ground-truth tests (rotation error 0.25° → 4.8°). Per-frame zero-mean priors, a separate GS stage and BIC + RMS-gain model selection were added.
+- **E57**: pye57 declares coordinates as single precision (~0.25 m error at UTM magnitudes); the export forces IEEE double.
+- **Turntable gate**: a static room plus horizontal object flow is explained by one fundamental matrix, so the dominant-motion fit can swallow the object; the moving cluster is now also separated by flow magnitude. Identifying the turntable motion no longer requires GRIC(F) < GRIC(H): a textured platter makes the object cluster planar-dominant, yet the baseline is real because the rotation axis does not pass through the camera. Pure camera rotation (no static background) is still rejected.
+
+## Licence
+
+Apache License 2.0, see `LICENSE`. Third-party engines keep their own licences; `vid2sfm --list-algos` shows the SPDX identifier of each and the licence gate refuses non-commercial weights unless explicitly allowed.
