@@ -114,6 +114,16 @@ def build_cli() -> argparse.ArgumentParser:
                         "as observed / generated / conflict; the measured model is not changed.")
     g.add_argument("--completion-resolution", type=int, default=128, help="Voxels along the longest scene axis.")
     g.add_argument("--completion-frames", type=int, default=32, help="Posed keyframes in the package (0 = all).")
+    g.add_argument("--grog3d", action="store_true",
+                   help="Complete the scene with Grog3D (facebook/grog3d; FAIR Noncommercial weights, needs "
+                        "--allow-noncommercial-weights; Linux + 80 GB GPU). vid2sfm picks the views, undistorts "
+                        "them, registers the mesh to the SfM frame and labels its provenance.")
+    g.add_argument("--grog3d-cmd", default="grog3d {images} --out {output}",
+                   help="Grog3D command template; {images} expands to the chosen views (reference first), "
+                        "{output} must receive single_repaired.ply or single.ply. May wrap a remote GPU call.")
+    g.add_argument("--grog3d-views", type=int, default=4, help="Views to give Grog3D (default 4, as its examples).")
+    g.add_argument("--grog3d-reference", default="",
+                   help="Keyframe name to use as Grog3D's reference view (default: the one seeing most points).")
 
     g = p.add_argument_group("Turntable")
     g.add_argument("--turntable", action="store_true",
@@ -173,6 +183,8 @@ def config_from_args(a: argparse.Namespace) -> PipelineConfig:
         avit_glimpses=a.avit_glimpses if a.avit_glimpses in (1, 4, 9) else 4,
         completion_package=a.completion_package, completion_cmd=a.complete_cmd,
         completion_resolution=max(8, a.completion_resolution), completion_frames=max(0, a.completion_frames),
+        grog3d=a.grog3d, grog3d_cmd=a.grog3d_cmd, grog3d_views=max(1, a.grog3d_views),
+        grog3d_reference=a.grog3d_reference,
     )
 
 

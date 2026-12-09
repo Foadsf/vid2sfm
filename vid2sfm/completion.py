@@ -79,6 +79,25 @@ class ObservationVolume:
 
 # --------------------------------------------------------------------------- observed surface
 
+def sample_mesh_surface(vertices: np.ndarray, faces: np.ndarray, n: int,
+                        seed: int = 0) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Area-uniform surface samples: (points (n, 3), face index (n,), barycentric weights (n, 3)).  Empty arrays
+    when the mesh has no area."""
+    v = np.asarray(vertices, np.float64)
+    f = np.asarray(faces, np.int64).reshape(-1, 3)
+    if not len(f) or not len(v):
+        return np.zeros((0, 3)), np.zeros(0, np.int64), np.zeros((0, 3))
+    a = 0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1)
+    if not np.isfinite(a.sum()) or a.sum() <= 0:
+        return np.zeros((0, 3)), np.zeros(0, np.int64), np.zeros((0, 3))
+    rng = np.random.default_rng(seed)
+    fi = rng.choice(len(f), size=n, p=a / a.sum())
+    r1, r2 = rng.random(n), rng.random(n)
+    s = np.sqrt(r1)
+    w = np.column_stack([1 - s, s * (1 - r2), s * r2])
+    return np.einsum("nk,nkj->nj", w, v[f[fi]]), fi, w
+
+
 def observed_surface_samples(store: MutableSceneStore, n_mesh_samples: int = 200_000,
                              seed: int = 0) -> Tuple[np.ndarray, np.ndarray]:
     """Points on the measured surface: mesh area samples, dense points and sparse points (all measured)."""
@@ -87,15 +106,9 @@ def observed_surface_samples(store: MutableSceneStore, n_mesh_samples: int = 200
     if len(store.mesh_faces) and len(store.mesh_vertices):
         v = np.asarray(store.mesh_vertices, np.float64)
         f = np.asarray(store.mesh_faces, np.int64)
-        a = 0.5 * np.linalg.norm(np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]]), axis=1)
-        if a.sum() > 0:
-            rng = np.random.default_rng(seed)
-            fi = rng.choice(len(f), size=n_mesh_samples, p=a / a.sum())
-            r1, r2 = rng.random(n_mesh_samples), rng.random(n_mesh_samples)
-            s = np.sqrt(r1)
-            w = np.column_stack([1 - s, s * (1 - r2), s * r2])
-            tri = v[f[fi]]
-            parts.append(np.einsum("nk,nkj->nj", w, tri))
+        pts, fi, w = sample_mesh_surface(v, f, n_mesh_samples, seed)
+        if len(pts):
+            parts.append(pts)
             if len(store.mesh_colors) == len(v):
                 c = np.asarray(store.mesh_colors, np.float64)
                 c = c * 255.0 if c.max(initial=0) <= 1.0 else c
@@ -406,8 +419,6 @@ def run_completion_tool(template: str, pkg: Path, vol: ObservationVolume, observ
                         tol: Optional[float] = None) -> Dict[str, object]:
     """Run a completion command template and label what it adds.  Placeholders: {package} {volume} {surface}
     {frames} {transforms} {output} {python}."""
-    import trimesh  # type: ignore
-
     out = pkg / "result"
     if out.exists():
         shutil.rmtree(out)
@@ -420,7 +431,16 @@ def run_completion_tool(template: str, pkg: Path, vol: ObservationVolume, observ
     mesh_path = _find_result_mesh(out)
     if mesh_path is None:
         raise RuntimeError(f"completion tool wrote no mesh ({', '.join(MESH_SUFFIXES)}) into {out}")
-    geo = trimesh.load(mesh_path, force="mesh", process=False)
+    v, f, rgb = load_mesh(mesh_path)
+    stats = label_and_write(v, f, rgb, observed_xyz, vol, pkg / "completed_provenance.ply", tol, log)
+    return {"tool_output": str(mesh_path), **stats}
+
+
+def load_mesh(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(vertices float64, faces int64, per-vertex rgb uint8; grey when the mesh has no vertex colours)."""
+    import trimesh  # type: ignore
+
+    geo = trimesh.load(path, force="mesh", process=False)
     v = np.asarray(geo.vertices, np.float64)
     f = np.asarray(getattr(geo, "faces", np.zeros((0, 3))), np.int64)
     try:
@@ -429,10 +449,17 @@ def run_completion_tool(template: str, pkg: Path, vol: ObservationVolume, observ
         rgb = np.full((len(v), 3), 180, np.uint8)
     if len(rgb) != len(v):
         rgb = np.full((len(v), 3), 180, np.uint8)
+    return v, f, np.asarray(rgb, np.uint8)
+
+
+def label_and_write(v: np.ndarray, f: np.ndarray, rgb: np.ndarray, observed_xyz: np.ndarray,
+                    vol: ObservationVolume, out_path: Path, tol: Optional[float] = None,
+                    log: Optional[LogFn] = None) -> Dict[str, object]:
+    """Label a world-frame completed mesh per vertex and write it as a provenance PLY."""
     prov = label_provenance(v, observed_xyz, vol, tol)
-    labelled = write_provenance_ply(pkg / "completed_provenance.ply", v, f, rgb, prov)
+    labelled = write_provenance_ply(out_path, v, f, rgb, prov)
     n = max(1, len(v))
-    stats = {"tool_output": str(mesh_path), "labelled_mesh": str(labelled), "vertices": int(len(v)),
+    stats = {"labelled_mesh": str(labelled), "vertices": int(len(v)),
              "faces": int(len(f)),
              "observed_fraction": round(float(np.sum(prov == OBSERVED)) / n, 4),
              "generated_fraction": round(float(np.sum(prov == GENERATED)) / n, 4),
@@ -465,4 +492,5 @@ def read_observation_volume(npz_path: Path) -> ObservationVolume:
 __all__: Sequence[str] = ("UNKNOWN", "FREE", "OCCUPIED", "OBSERVED", "GENERATED", "CONFLICT", "ObservationVolume",
                           "observed_surface_samples", "build_observation_volume", "write_completion_package",
                           "label_provenance", "write_provenance_ply", "run_completion_tool", "complete_scene",
-                          "read_observation_volume", "opengl_c2w")
+                          "read_observation_volume", "opengl_c2w", "sample_mesh_surface", "load_mesh",
+                          "label_and_write")

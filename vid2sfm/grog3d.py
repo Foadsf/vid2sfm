@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Grog3D scene completion, grounded and checked against the SfM model.
+
+Grog3D (Meta, huggingface.co/facebook/grog3d) turns a few unposed images into a complete scene mesh: VGGT-Omega
+predicts points for the visible surfaces and a TRELLIS.2 flow model generates the rest.  Its mesh comes out in
+the first image's camera frame (OpenCV axes) in VGGT-Omega's arbitrary units.
+
+vid2sfm adds what Grog3D cannot know by itself:
+
+1. view choice: the reference view sees the most SfM points; the others are picked greedily to cover the most
+   points not yet seen.  Images are undistorted with the calibrated lens model, since VGGT-Omega assumes a
+   pinhole camera;
+2. registration: the reference camera's SfM pose fixes the rotation and origin; the scale comes from SfM
+   points along the reference view's rays and a trimmed Sim(3) ICP refines the result.  The run is rejected
+   unless most SfM points end up on the mesh;
+3. provenance: each vertex is labelled observed, generated, or "generated in space a camera saw as empty",
+   using the observation volume from vid2sfm.completion.
+
+The weights are under the FAIR Noncommercial Research License, so the run needs --allow-noncommercial-weights.
+Grog3D needs Linux and an 80 GB GPU, so the command template may wrap a remote call: it must leave
+Grog3D's output files in {output}.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .completion import label_and_write, load_mesh, sample_mesh_surface, write_completion_package
+from .geometry import params_to_full, qvec_to_rotmat
+from .runtime import CancelToken, run_preemptible, split_command_template
+from .scene import MutableSceneStore
+
+LogFn = Callable[[str], None]
+
+GROG3D_DEFAULT_CMD = "grog3d {images} --out {output}"
+GROG3D_WEIGHT_LICENCE = "FAIR Noncommercial Research License"
+GROG3D_RESULT_NAMES = ("single_repaired.ply", "single.ply")
+_IMAGES_TOKEN = "\x00vid2sfm-images\x00"
+
+
+def licence_check(allow_noncommercial: bool) -> Optional[str]:
+    if allow_noncommercial:
+        return None
+    return (f"Grog3D weights are licensed '{GROG3D_WEIGHT_LICENCE}' (as is the bundled VGGT-Omega); "
+            "pass --allow-noncommercial-weights to use them")
+
+
+# --------------------------------------------------------------------------- view selection
+
+def _observations(store: MutableSceneStore) -> Dict[int, set]:
+    obs: Dict[int, set] = {iid: set() for iid in store.images}
+    for pid, p in store.points3D.items():
+        for iid in np.asarray(p.image_ids).tolist():
+            if int(iid) in obs:
+                obs[int(iid)].add(pid)
+    return obs
+
+
+def select_views(store: MutableSceneStore, n_views: int, reference: str = "") -> List[int]:
+    """Image ids for Grog3D, reference first.  The reference is `reference` (an image name) or the image that
+    sees the most SfM points.  The other views are added greedily, each covering the most points not yet seen,
+    with ties going to the camera farthest from those already chosen.  Only images the reference's size
+    qualify, since Grog3D needs all inputs the same size."""
+    if not store.images:
+        raise ValueError("no registered images")
+    obs = _observations(store)
+    by_name = {im.name: iid for iid, im in store.images.items()}
+    by_base = {Path(im.name).name: iid for iid, im in store.images.items()}
+    if reference:
+        ref = by_name.get(reference, by_base.get(Path(reference).name))
+        if ref is None:
+            raise ValueError(f"reference image '{reference}' is not registered")
+    else:
+        ref = max(obs, key=lambda i: (len(obs[i]), -i))
+    size = (store.cameras[store.images[ref].camera_id].width, store.cameras[store.images[ref].camera_id].height)
+    pool = [i for i in store.images if i != ref
+            and (store.cameras[store.images[i].camera_id].width,
+                 store.cameras[store.images[i].camera_id].height) == size]
+    centre = {i: -qvec_to_rotmat(im.qvec).T @ im.tvec for i, im in store.images.items()}
+    chosen = [ref]
+    covered = set(obs[ref])
+    while pool and len(chosen) < max(1, n_views):
+        def score(i: int) -> Tuple[int, float]:
+            return len(obs[i] - covered), min(float(np.linalg.norm(centre[i] - centre[c])) for c in chosen)
+        best = max(pool, key=score)
+        chosen.append(best)
+        covered |= obs[best]
+        pool.remove(best)
+    rest = sorted(chosen[1:], key=lambda i: store.images[i].name)
+    return [ref] + rest
+
+
+def write_views(store: MutableSceneStore, image_ids: Sequence[int], out_dir: Path) -> List[Path]:
+    """Undistorted copies (same size and focal length) named `NN_<original>`, reference first."""
+    import cv2
+
+    src_dir = Path(store.keyframes_dir) if store.keyframes_dir else None
+    if src_dir is None:
+        raise RuntimeError("the scene has no keyframe directory; Grog3D needs the images")
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    paths: List[Path] = []
+    for k, iid in enumerate(image_ids):
+        im = store.images[iid]
+        src = src_dir / im.name
+        img = cv2.imread(str(src), cv2.IMREAD_COLOR)
+        if img is None:
+            raise FileNotFoundError(f"keyframe {src} is missing")
+        cam = store.cameras[im.camera_id]
+        full, exact = params_to_full(cam.model_id, cam.params, cam.width, cam.height)
+        dist = full[[4, 5, 6, 7, 8, 9, 10, 11]]
+        if exact and np.any(dist != 0):
+            K = np.array([[full[0], 0, full[2]], [0, full[1], full[3]], [0, 0, 1]])
+            img = cv2.undistort(img, K, dist)
+        dst = out_dir / f"{k:02d}_{Path(im.name).stem}.png"
+        cv2.imwrite(str(dst), img)
+        paths.append(dst)
+    return paths
+
+
+# --------------------------------------------------------------------------- registration
+
+def umeyama(src: np.ndarray, dst: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
+    """Least-squares similarity dst ~ s R src + t (Umeyama 1991)."""
+    mu_s, mu_d = src.mean(0), dst.mean(0)
+    a, b = src - mu_s, dst - mu_d
+    U, S, Vt = np.linalg.svd(b.T @ a / len(src))
+    D = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        D[2, 2] = -1
+    R = U @ D @ Vt
+    var = (a ** 2).sum() / len(src)
+    s = float(np.trace(np.diag(S) @ D) / var) if var > 0 else 1.0
+    return s, R, mu_d - s * R @ mu_s
+
+
+def initial_scale(samples: np.ndarray, ref_points: np.ndarray, max_angle: float = 0.01) -> Tuple[float, int]:
+    """Scale from mesh frame to the reference camera frame: median depth ratio of SfM points the reference view
+    sees to the front-most mesh sample along the same ray.  Returns (scale, number of rays used)."""
+    from scipy.spatial import cKDTree
+
+    pts = ref_points[ref_points[:, 2] > 0]
+    smp = samples[samples[:, 2] > 0]
+    if not len(pts) or not len(smp):
+        return float("nan"), 0
+    d_s = np.linalg.norm(smp, axis=1)
+    d_p = np.linalg.norm(pts, axis=1)
+    tree = cKDTree(smp / d_s[:, None])
+    k = min(32, len(smp))
+    dist, idx = tree.query(pts / d_p[:, None], k=k, distance_upper_bound=max_angle)
+    dist, idx = np.atleast_2d(dist), np.atleast_2d(idx)
+    hit = np.isfinite(dist)
+    depth = np.where(hit, d_s[np.minimum(idx, len(smp) - 1)], np.inf).min(axis=1)
+    ok = np.isfinite(depth) & (depth > 0)
+    if not ok.any():
+        return float("nan"), 0
+    return float(np.median(d_p[ok] / depth[ok])), int(ok.sum())
+
+
+def register_mesh(vertices: np.ndarray, faces: np.ndarray, points_cam: np.ndarray, ref_mask: np.ndarray,
+                  tol: float, iters: int = 40, trim: float = 0.8, n_samples: int = 200_000,
+                  seed: int = 0) -> Tuple[np.ndarray, Dict[str, object]]:
+    """Similarity (4x4) taking the mesh frame to the reference camera frame, and fit statistics.  `points_cam`
+    are SfM points in the reference camera frame; `ref_mask` marks the ones the reference view observed."""
+    from scipy.spatial import cKDTree
+
+    smp, _, _ = sample_mesh_surface(vertices, faces, n_samples, seed)
+    if not len(smp):
+        smp = np.asarray(vertices, np.float64)
+    s0, rays = initial_scale(smp, points_cam[ref_mask])
+    info: Dict[str, object] = {"initial_scale": s0, "scale_rays": rays}
+    if not np.isfinite(s0) or s0 <= 0:
+        info.update({"accepted": False, "reason": "no SfM point of the reference view lies on a mesh ray"})
+        return np.eye(4), info
+    s, R, t = s0, np.eye(3), np.zeros(3)
+    prev = np.inf
+    for _ in range(iters):
+        cur = s * smp @ R.T + t
+        d, j = cKDTree(cur).query(points_cam, k=1)
+        keep = d <= np.quantile(d, trim)
+        if keep.sum() < 3:
+            break
+        s, R, t = umeyama(smp[j[keep]], points_cam[keep])
+        err = float(np.mean(d[keep]))
+        if abs(prev - err) <= 1e-6 * max(err, 1e-12):
+            break
+        prev = err
+    d, _ = cKDTree(s * smp @ R.T + t).query(points_cam, k=1)
+    inlier = float(np.mean(d <= tol))
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = s * R, t
+    info.update({"scale": float(s), "rotation_deg": float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))),
+                 "inlier_fraction": round(inlier, 4),
+                 "inlier_fraction_reference_view": round(float(np.mean(d[ref_mask] <= tol)) if ref_mask.any() else 0.0, 4),
+                 "median_residual": float(np.median(d)), "tolerance": float(tol), "points": int(len(points_cam))})
+    return T, info
+
+
+# --------------------------------------------------------------------------- run
+
+def _find_grog3d_mesh(out: Path) -> Optional[Path]:
+    for name in GROG3D_RESULT_NAMES:
+        hits = sorted(out.rglob(name))
+        if hits:
+            return hits[0]
+    cands = [p for p in out.rglob("*") if p.is_file() and p.suffix.lower() in (".ply", ".obj", ".glb")]
+    return max(cands, key=lambda p: p.stat().st_size) if cands else None
+
+
+def build_command(template: str, images: Sequence[Path], subs: Dict[str, str]) -> List[str]:
+    """Split the template; a token that is exactly {images} expands to one argument per image."""
+    parts = split_command_template(template, images=_IMAGES_TOKEN, **subs)
+    cmd: List[str] = []
+    for p in parts:
+        if p == _IMAGES_TOKEN:
+            cmd.extend(str(x) for x in images)
+        elif _IMAGES_TOKEN in p:
+            cmd.append(p.replace(_IMAGES_TOKEN, " ".join(str(x) for x in images)))
+        else:
+            cmd.append(p)
+    return cmd
+
+
+def run_grog3d(store: MutableSceneStore, out_dir: Path, template: str = GROG3D_DEFAULT_CMD, n_views: int = 4,
+               reference: str = "", allow_noncommercial: bool = False, resolution: int = 128, n_frames: int = 32,
+               min_inlier_fraction: float = 0.5, cancel: Optional[CancelToken] = None,
+               log: Optional[LogFn] = None) -> Dict[str, object]:
+    """Write the completion package, run Grog3D on chosen views, register its mesh to the SfM frame and label
+    it.  The measured model is never modified."""
+    blocked = licence_check(allow_noncommercial)
+    if blocked:
+        raise PermissionError(blocked)
+    say = log or (lambda _m: None)
+    pkg, vol, surf = write_completion_package(store, out_dir, resolution, n_frames, log)
+    work = pkg / "grog3d"
+    ids = select_views(store, n_views, reference)
+    views = write_views(store, ids, work / "views")
+    out = work / "output"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    ref = store.images[ids[0]]
+    say(f"[GROG3D] {len(ids)} views, reference {ref.name}: " + ", ".join(store.images[i].name for i in ids))
+    subs = {"output": str(out), "views": str(work / "views"), "package": str(pkg), "python": sys.executable}
+    run_preemptible(build_command(template, views, subs), cancel, on_log=log)
+    mesh_path = _find_grog3d_mesh(out)
+    if mesh_path is None:
+        raise RuntimeError(f"Grog3D wrote no mesh into {out}")
+    v, f, rgb = load_mesh(mesh_path)
+
+    Rw = qvec_to_rotmat(ref.qvec)
+    tw = np.asarray(ref.tvec, np.float64)
+    pids = list(store.points3D)
+    P = np.array([store.points3D[p].xyz for p in pids], np.float64).reshape(-1, 3)
+    ref_mask = np.array([ids[0] in set(np.asarray(store.points3D[p].image_ids).tolist()) for p in pids], bool)
+    T, fit = register_mesh(v, f, P @ Rw.T + tw, ref_mask, tol=2.0 * vol.voxel_size)
+    c2w = np.eye(4)
+    c2w[:3, :3], c2w[:3, 3] = Rw.T, -Rw.T @ tw
+    to_world = c2w @ T
+    info: Dict[str, object] = {"views": [store.images[i].name for i in ids], "reference": ref.name,
+                               "tool_output": str(mesh_path), "registration": fit,
+                               "grog3d_to_world": to_world.tolist(), "weights_licence": GROG3D_WEIGHT_LICENCE}
+    accepted = bool(fit.get("scale")) and float(fit.get("inlier_fraction", 0.0)) >= min_inlier_fraction
+    fit["accepted"] = accepted
+    if not accepted:
+        fit.setdefault("reason", f"only {100 * float(fit.get('inlier_fraction', 0)):.0f}% of SfM points lie within "
+                                 f"{fit.get('tolerance', 0):.3g} of the registered mesh (need "
+                                 f"{100 * min_inlier_fraction:.0f}%)")
+    (work / "registration.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    if not accepted:
+        say(f"[GROG3D] registration rejected: {fit['reason']}; nothing labelled")
+        return {"status": "rejected", **info}
+    say(f"[GROG3D] registered: scale {fit['scale']:.4g}, ICP rotation {fit['rotation_deg']:.2f} deg, "
+        f"{100 * fit['inlier_fraction']:.1f}% of SfM points on the mesh")
+    vw = v @ to_world[:3, :3].T + to_world[:3, 3]
+    stats = label_and_write(vw, f, rgb, surf, vol, work / "completed_provenance.ply", None, log)
+    glb = sorted(out.rglob("*.glb"))
+    if glb:
+        info["textured_glb_note"] = (f"{glb[0].name} stays in Grog3D's frame; apply grog3d_to_world from "
+                                     "registration.json to place it")
+    return {"status": "done", **info, **stats}
+
+
+__all__: Sequence[str] = ("GROG3D_DEFAULT_CMD", "GROG3D_WEIGHT_LICENCE", "licence_check", "select_views",
+                          "write_views", "umeyama", "initial_scale", "register_mesh", "build_command", "run_grog3d")

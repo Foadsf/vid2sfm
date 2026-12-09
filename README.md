@@ -76,6 +76,16 @@ A video never sees everything: the backs of furniture, the floor under a desk, t
 
 GenComplete's code and weights are not released yet (December 2026) and no licence is published, so vid2sfm ships no wrapper for it; the package and the command template are the integration point once it is.
 
+### Grog3D
+
+[Grog3D](https://huggingface.co/facebook/grog3d) (Meta) turns a few unposed images into a complete scene mesh. VGGT-Ω supplies points for the visible surfaces and a TRELLIS.2 flow model generates the rest. On its own it returns a mesh in the first image's camera frame, in VGGT-Ω's arbitrary units, with nothing to say which parts were seen. `--grog3d --allow-noncommercial-weights` adds what vid2sfm knows:
+
+1. **Views**: the reference view is the keyframe that sees the most SfM points; the others are added greedily to cover the points not yet seen. All of them come from the reference's camera and are undistorted with the calibrated lens model, because VGGT-Ω assumes a pinhole camera.
+2. **Registration**: the reference camera's SfM pose fixes rotation and origin. The scale is the median depth ratio of SfM points along the reference view's rays, and a trimmed Sim(3) ICP refines the result. The run is rejected, and nothing labelled, unless at least half the SfM points lie within two voxels of the mesh.
+3. **Provenance**: the registered mesh is labelled observed / generated / conflict against the observation volume, as above, and written to `completion/grog3d/completed_provenance.ply`. `registration.json` records the views, the fit and the 4×4 `grog3d_to_world` transform. A textured GLB stays in Grog3D's frame; apply that matrix to place it.
+
+`--grog3d-cmd` defaults to `grog3d {images} --out {output}`. `{images}` expands to one argument per view, reference first. Grog3D needs Linux and an 80 GB GPU, so on a laptop the template would wrap a remote call that leaves `single_repaired.ply` in `{output}`. `--grog3d-views` (default 4, as in Grog3D's examples) and `--grog3d-reference <keyframe>` override the view choice. The weights (and the bundled VGGT-Ω) are under the FAIR Noncommercial Research License. In December 2026 the GitHub repository linked from the model card returned 404, so Grog3D's own CLI flags beyond its model card are unverified.
+
 ## Studio
 
 ```powershell
@@ -110,7 +120,7 @@ Every stage is cached under a content hash of its inputs and configuration.
 
 ## Verification
 
-`pytest -m "not slow"` runs 55 tests in about two minutes; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
+`pytest -m "not slow"` runs 60 tests in about two minutes; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
 
 - **Design-document oracles**: GRIC disambiguates turntable vs static background; pure rotation is rejected (with a positive control); RS + breathing BA converges below 0.15 px; a global-shutter model cannot explain RS data.
 - **Rolling-shutter selection**: on a hand-held-style orbit the RS model is adopted for RS-rendered data and rejected for the same scene rendered global-shutter (same noise).
@@ -125,8 +135,9 @@ Every stage is cached under a content hash of its inputs and configuration.
 - **Phone footage** (hand-held 1080p portrait video of a cluttered room, no ground truth): 35/35 keyframes registered, 8,942 points, final RMS 0.54 px, RS model selected (9 % RMS gain), noise-adaptive cull at 1.43 px. The earlier fixed 0.6 px cull discarded 45 % of the points on this footage; the threshold is now max(`--max-reproj-error`, the 99 % point of the measured residual noise).
 
 - **Scan-completion package**: on a synthetic room with an occluder, the volume marks the walls occupied, the space in front free and the occluder's shadow unknown; `transforms.json` reproduces COLMAP's projection exactly; a stand-in completion tool's output is labelled observed / generated / conflict correctly, and a tool that writes nothing fails loudly. Against sim3d ground truth, 1.55 % of the true surface falls in "free" voxels at the default 128-voxel resolution (5.8 % at 32). A z-buffer over sparse points or the mesh interpolated from them raised that to 26–32 %, which is why it now runs on dense MVS points only. On the phone footage the measured mesh, fed back as if it were a completion, comes back 100 % observed. With sparse SfM alone most of the volume stays unknown (94 % on the sim3d scene); dense MVS adds much more free-space evidence.
+- **Grog3D adapter**: a stand-in writes the true scene the way Grog3D would: in the reference camera's frame, at 0.37 of the scale, tilted 0.7°, plus a generated patch in the occluder's shadow and one in seen-through space. The adapter recovers the scale within 1 % and the tilt within 0.15°, puts every vertex back within 1 % of its world position, and labels the three parts observed, generated and conflict. An unrelated mesh is rejected. Two deliberately broken versions (rotation direction swapped, ICP removed) both fail the test. On the phone footage, with the measured office mesh returned as a stand-in (scale 0.37, 1° tilt), the adapter recovers scale 2.704 against 2.703 and a 1.04° tilt, with 93 % of 8,942 SfM points on the mesh, in 15 s.
 
-Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), and metric accuracy on real footage (no ground truth). IREE compilation from the design document is not implemented; SPIR-V is hand-assembled instead (see Compute). Not tested here: AMD, Apple and ARM OpenCL drivers, and ONNX Runtime GPU providers (only the CPU provider is installed).
+Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), Grog3D itself (needs an 80 GB Linux GPU; its code repository was not reachable), and metric accuracy on real footage (no ground truth). IREE compilation from the design document is not implemented; SPIR-V is hand-assembled instead (see Compute). Not tested here: AMD, Apple and ARM OpenCL drivers, and ONNX Runtime GPU providers (only the CPU provider is installed).
 
 ## Deviations from the design document
 

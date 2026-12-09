@@ -101,6 +101,11 @@ class PipelineConfig:
     completion_cmd: str = ""
     completion_resolution: int = 128
     completion_frames: int = 32
+    # Grog3D (vid2sfm.grog3d): choose views, run it, register its mesh to the SfM frame, label provenance.
+    grog3d: bool = False
+    grog3d_cmd: str = "grog3d {images} --out {output}"
+    grog3d_views: int = 4
+    grog3d_reference: str = ""
     # Pair retrieval (vid2sfm.retrieval): auto = RootSIFT signature for turntable cross-ring pairs, none for hand-held.
     retrieval: str = "auto"
     retrieval_topk: int = 5
@@ -144,7 +149,13 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
     blocked = license_gate(cfg.sfm_algo, cfg.allow_noncommercial)
     if blocked:
         raise PermissionError(f"[LICENSE GATE] {blocked}")
-    videos = [Path(v).expanduser().resolve(strict=True) for v in cfg.video_paths]
+    if cfg.grog3d:
+        from .grog3d import licence_check
+
+        blocked = licence_check(cfg.allow_noncommercial)
+        if blocked:
+            raise PermissionError(f"[LICENSE GATE] {blocked}")
+    videos =[Path(v).expanduser().resolve(strict=True) for v in cfg.video_paths]
     out_dir = Path(cfg.output_dir).expanduser().resolve() if cfg.output_dir else default_output_dir(videos[0])
     work = out_dir / "_work"
     dag_dir = work / "_dag"
@@ -444,6 +455,15 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         cancel.check()
         completion_info = {"status": "done", **complete_scene(
             store, out_dir, cfg.completion_cmd, cfg.completion_resolution, cfg.completion_frames, cancel, log)}
+    if cfg.grog3d:
+        from .grog3d import run_grog3d
+
+        cancel.check()
+        res = run_grog3d(store, out_dir, cfg.grog3d_cmd, cfg.grog3d_views, cfg.grog3d_reference,
+                         cfg.allow_noncommercial, cfg.completion_resolution, cfg.completion_frames, cancel=cancel,
+                         log=log)
+        completion_info = {**completion_info, "status": "done", "grog3d": res}
+        completion_info.pop("reason", None)
 
     manifest = {
         "tool": f"vid2sfm {__version__}",
