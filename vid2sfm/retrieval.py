@@ -158,10 +158,10 @@ def retrieval_pairs(G: np.ndarray, topk: int, skip_window: int) -> List[Tuple[in
 
 def global_descriptors(method: str, frames: Sequence[Path], local_descs: Sequence[np.ndarray],
                        checkpoint: str = "", allow_noncommercial: bool = False, glimpses: int = 4,
-                       log: Optional[LogFn] = None) -> Tuple[np.ndarray, Dict[str, object]]:
+                       log: Optional[LogFn] = None, device: str = "auto") -> Tuple[np.ndarray, Dict[str, object]]:
     if method == "avit":
         ck = resolve_avit_checkpoint(checkpoint, allow_noncommercial)
-        d = AvitDescriber(ck, glimpses=glimpses)
+        d = AvitDescriber(ck, device=device, glimpses=glimpses)
         return d.describe(frames, log), {"method": "avit", "checkpoint": ck.name, "weights_licence": d.licence,
                                          "code_licence": "MIT", "glimpses": glimpses, "device": d.device}
     return rootsift_global(local_descs), {"method": "rootsift"}

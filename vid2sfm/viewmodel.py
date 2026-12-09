@@ -21,6 +21,7 @@ from .model import (ALL_MESH_FORMATS, ALL_PC_FORMATS, WORKFLOW_PRESETS, CameraIn
                     apply_metric_scale_to_store, execute_pipeline_with_callbacks, export_calibrated_store_artifacts,
                     generate_synthetic_metrology_demo, pack_store_to_gpu_payload, probe_video_metadata,
                     ray_pick_camera_frustum, ray_pick_scene_point)
+from .compute import COMPUTE_BACKENDS
 from .pipeline import STAGE_TITLES
 from .runtime import CancelToken
 from .sfm import ALGO_CATALOG
@@ -85,7 +86,7 @@ class MainViewModel(QObject):
 
     STAGE_TITLES = STAGE_TITLES
     SHADER_MODES = ("cad_lit_wire", "pbr_metallic", "normals", "heatmap", "xray_hologram", "points")
-    COMPUTE_BACKENDS = ("auto", "opencl", "vulkan-spirv", "webgpu", "rocm", "openvino", "directml", "cuda", "cpu")
+    COMPUTE_BACKENDS = COMPUTE_BACKENDS
     MESHERS = ("auto", "openmvs", "poisson", "alpha", "none")
     BG_MASKS = ("auto-temporal", "aruco-mat", "bg-plate", "none")
 

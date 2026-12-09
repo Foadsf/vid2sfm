@@ -51,6 +51,9 @@ vid2sfm-studio = "vid2sfm.studio:main"
 [tool.setuptools.packages.find]
 include = ["vid2sfm*"]
 
+[tool.setuptools.package-data]
+vid2sfm = ["kernels/*.spv", "kernels/*.spvasm"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["slow: end-to-end runs on synthetic video (minutes)", "gui: needs a display / OpenGL context"]

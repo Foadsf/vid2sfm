@@ -177,7 +177,7 @@ def select_keyframes(
             if cancel is not None:
                 cancel.check("keyframe gating")
             batch = frames[start:start + window]
-            scores = [scorer.score(load_gray_normalized(p)) for p in batch]
+            scores = scorer.score_batch([load_gray_normalized(p) for p in batch])
             best = int(np.argmax(scores))
             src = batch[best]
             src_no = int(src.stem.split("_")[-1])

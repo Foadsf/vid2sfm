@@ -13,24 +13,12 @@ Feature extraction and matching.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-ORT_PROVIDER_ORDER: Dict[str, List[str]] = {
-    "auto": ["WebGpuExecutionProvider", "MIGraphXExecutionProvider", "ROCMExecutionProvider",
-             "OpenVINOExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider",
-             "CUDAExecutionProvider", "CPUExecutionProvider"],
-    "webgpu": ["WebGpuExecutionProvider", "CPUExecutionProvider"],
-    "vulkan-spirv": ["WebGpuExecutionProvider", "CPUExecutionProvider"],
-    "rocm": ["MIGraphXExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"],
-    "openvino": ["OpenVINOExecutionProvider", "CPUExecutionProvider"],
-    "directml": ["DmlExecutionProvider", "CPUExecutionProvider"],
-    "cuda": ["CUDAExecutionProvider", "CPUExecutionProvider"],
-    "opencl": ["OpenVINOExecutionProvider", "CPUExecutionProvider"],
-    "cpu": ["CPUExecutionProvider"],
-}
+from .compute import ORT_PROVIDER_ORDER  # single table shared with the backend resolver
 
 
 def create_vendor_neutral_ort_session(onnx_path: Path, backend: str = "auto"):

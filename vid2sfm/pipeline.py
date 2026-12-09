@@ -40,6 +40,7 @@ from .runtime import CancelToken, DAGCheckpoint, file_sha256
 from .scene import MutableSceneStore, apply_metric_scale_to_store
 from .sfm import (ALGO_CATALOG, build_verified_database, license_gate, run_sfm_solver, sequential_pairs,
                   split_shared_cameras)
+from .compute import resolve_backend
 from .sharpness import HeterogeneousSharpnessScorer
 
 STAGE_TITLES = ("01 Keyframe Gate", "02 GRIC Epipolar SfM", "03 Rolling-Shutter BA", "04 Dense & 3DGS",
@@ -158,6 +159,10 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
     stage(StageProgressEvent(0, STAGE_TITLES[0], "running", 4, "Hashing inputs, decoding lossless frames..."))
     shas = [file_sha256(v) for v in videos]
     kf_dir = work / "keyframes"
+    compute_plan = resolve_backend(cfg.compute_backend, cfg.opencl_device)
+    log(f"[COMPUTE] requested {cfg.compute_backend}: {compute_plan.summary()}")
+    for note in compute_plan.notes:
+        log(f"[COMPUTE] {note}")
     s1_key = {"v": __version__, "sha": shas, "fps": cfg.fps_cap, "win": cfg.keyframe_window, "gate": cfg.gric_gate,
               "flow": cfg.min_flow_px, "gap": cfg.max_gap}
     s1_cached = dag.is_cached("01_keyframes", s1_key) and kf_dir.is_dir()
@@ -166,8 +171,7 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
             stale.unlink()
 
     def _stage1() -> Dict[str, object]:
-        scorer = HeterogeneousSharpnessScorer(prefer_opencl=cfg.compute_backend != "cpu",
-                                              device_hint=cfg.opencl_device or None)
+        scorer = HeterogeneousSharpnessScorer(plan=compute_plan)
         log(f"[ACCEL] Keyframe sharpness backend: {scorer.device_name}")
         rings, metas = [], []
         for r, v in enumerate(videos):
@@ -182,7 +186,7 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         per_ring = [sum(1 for d in diags if d.ring == r and d.accepted_3d) for r in range(len(rings))]
         return {"keyframes": [d.filename for d in diags if d.accepted_3d], "ring_counts": per_ring,
                 "diagnostics": [diag_to_dict(d) for d in diags], "device": scorer.device_name, "videos": metas,
-                "decoded_frames": [len(r) for r in rings]}
+                "decoded_frames": [len(r) for r in rings], "sharpness_dispatch": scorer.report()}
 
     kf = dag.run_stage("01_keyframes", s1_key, _stage1)
     diags = [diag_from_dict(d) for d in kf["diagnostics"]]  # type: ignore[union-attr]
@@ -258,7 +262,7 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
                 from .retrieval import global_descriptors
 
                 g, info = global_descriptors(method, frames, descs, cfg.avit_checkpoint, cfg.allow_noncommercial,
-                                             cfg.avit_glimpses, log)
+                                             cfg.avit_glimpses, log, device=compute_plan.torch_device or "cpu")
                 graph_extra["retrieval"] = info
                 return g
 
@@ -450,7 +454,9 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         "inputs": [{"path": str(v), "sha256": s} for v, s in zip(videos, shas)],
         "config": _jsonable(asdict(cfg)),
         "keyframes": {"count": len(frames), "decoded": kf["decoded_frames"], "ring_counts": ring_counts,
-                      "accel": kf["device"], "turntable_votes": tt_votes},
+                      "accel": kf["device"], "sharpness_dispatch": kf.get("sharpness_dispatch"),
+                      "turntable_votes": tt_votes},
+        "compute": compute_plan.to_dict(),
         "sfm": {"algo": cfg.sfm_algo, "spdx": ALGO_CATALOG[cfg.sfm_algo].spdx, **sfm_res},
         "bundle_adjustment": ba,
         "surface": {"mesher": mesher, "note": surface_note, "triangles": int(len(store.mesh_faces)),

@@ -1,0 +1,122 @@
+; SPDX-License-Identifier: Apache-2.0
+; Batched Sobel-Tenengrad row sums, fp32 accumulation, OpenCL SPIR-V 1.0 (Kernel capability, Physical64).
+; Same contract as tenengrad_rows_batched in sharpness.py:
+;   global size (height - 2, n_images); out[b * (height - 2) + r - 1] = sum_c gx^2 + gy^2 over row r of image b.
+; Hand-written (no OpenCL C compiler needed at run time); assembled with spirv-as, checked with spirv-val
+; (tools/build_kernels.py).
+               OpCapability Addresses
+               OpCapability Kernel
+               OpCapability Int64
+               OpMemoryModel Physical64 OpenCL
+               OpEntryPoint Kernel %main "tenengrad_rows_batched" %gid
+               OpName %main "tenengrad_rows_batched"
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %gid Constant
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+      %ulong = OpTypeInt 64 0
+      %float = OpTypeFloat 32
+       %bool = OpTypeBool
+    %v3ulong = OpTypeVector %ulong 3
+  %p_in_v3ul = OpTypePointer Input %v3ulong
+     %p_cw_f = OpTypePointer CrossWorkgroup %float
+       %fnty = OpTypeFunction %void %p_cw_f %p_cw_f %uint %uint
+        %gid = OpVariable %p_in_v3ul Input
+         %u1 = OpConstant %uint 1
+         %u2 = OpConstant %uint 2
+         %f0 = OpConstant %float 0
+         %f2 = OpConstant %float 2
+       %main = OpFunction %void None %fnty
+        %img = OpFunctionParameter %p_cw_f
+        %out = OpFunctionParameter %p_cw_f
+          %w = OpFunctionParameter %uint
+          %h = OpFunctionParameter %uint
+      %entry = OpLabel
+          %g = OpLoad %v3ulong %gid Aligned 32
+      %gx64 = OpCompositeExtract %ulong %g 0
+      %gy64 = OpCompositeExtract %ulong %g 1
+         %gx = OpUConvert %uint %gx64
+          %b = OpUConvert %uint %gy64
+          %r = OpIAdd %uint %gx %u1
+        %hm1 = OpISub %uint %h %u1
+        %inr = OpULessThan %bool %r %hm1
+               OpBranchConditional %inr %body %exit
+       %body = OpLabel
+         %wh = OpIMul %uint %w %h
+       %base = OpIMul %uint %b %wh
+        %rm1 = OpISub %uint %r %u1
+       %roff = OpIMul %uint %rm1 %w
+         %rm = OpIAdd %uint %base %roff
+         %r0 = OpIAdd %uint %rm %w
+         %rp = OpIAdd %uint %r0 %w
+        %wm1 = OpISub %uint %w %u1
+               OpBranch %loop
+       %loop = OpLabel
+          %c = OpPhi %uint %u1 %body %cn %step
+        %acc = OpPhi %float %f0 %body %accn %step
+       %more = OpULessThan %bool %c %wm1
+               OpBranchConditional %more %step %done
+       %step = OpLabel
+         %cm = OpISub %uint %c %u1
+         %cp = OpIAdd %uint %c %u1
+        %i00 = OpIAdd %uint %rm %cm
+        %i01 = OpIAdd %uint %rm %c
+        %i02 = OpIAdd %uint %rm %cp
+        %i10 = OpIAdd %uint %r0 %cm
+        %i12 = OpIAdd %uint %r0 %cp
+        %i20 = OpIAdd %uint %rp %cm
+        %i21 = OpIAdd %uint %rp %c
+        %i22 = OpIAdd %uint %rp %cp
+        %l00 = OpUConvert %ulong %i00
+        %l01 = OpUConvert %ulong %i01
+        %l02 = OpUConvert %ulong %i02
+        %l10 = OpUConvert %ulong %i10
+        %l12 = OpUConvert %ulong %i12
+        %l20 = OpUConvert %ulong %i20
+        %l21 = OpUConvert %ulong %i21
+        %l22 = OpUConvert %ulong %i22
+        %p00 = OpInBoundsPtrAccessChain %p_cw_f %img %l00
+        %p01 = OpInBoundsPtrAccessChain %p_cw_f %img %l01
+        %p02 = OpInBoundsPtrAccessChain %p_cw_f %img %l02
+        %p10 = OpInBoundsPtrAccessChain %p_cw_f %img %l10
+        %p12 = OpInBoundsPtrAccessChain %p_cw_f %img %l12
+        %p20 = OpInBoundsPtrAccessChain %p_cw_f %img %l20
+        %p21 = OpInBoundsPtrAccessChain %p_cw_f %img %l21
+        %p22 = OpInBoundsPtrAccessChain %p_cw_f %img %l22
+        %a00 = OpLoad %float %p00 Aligned 4
+        %a01 = OpLoad %float %p01 Aligned 4
+        %a02 = OpLoad %float %p02 Aligned 4
+        %a10 = OpLoad %float %p10 Aligned 4
+        %a12 = OpLoad %float %p12 Aligned 4
+        %a20 = OpLoad %float %p20 Aligned 4
+        %a21 = OpLoad %float %p21 Aligned 4
+        %a22 = OpLoad %float %p22 Aligned 4
+        %dxa = OpFSub %float %a02 %a00
+        %dxb = OpFSub %float %a12 %a10
+        %dxc = OpFSub %float %a22 %a20
+       %dxb2 = OpFMul %float %f2 %dxb
+        %sx1 = OpFAdd %float %dxa %dxb2
+        %gxv = OpFAdd %float %sx1 %dxc
+        %dya = OpFSub %float %a20 %a00
+        %dyb = OpFSub %float %a21 %a01
+        %dyc = OpFSub %float %a22 %a02
+       %dyb2 = OpFMul %float %f2 %dyb
+        %sy1 = OpFAdd %float %dya %dyb2
+        %gyv = OpFAdd %float %sy1 %dyc
+        %gx2 = OpFMul %float %gxv %gxv
+        %gy2 = OpFMul %float %gyv %gyv
+        %e = OpFAdd %float %gx2 %gy2
+       %accn = OpFAdd %float %acc %e
+         %cn = OpIAdd %uint %c %u1
+               OpBranch %loop
+       %done = OpLabel
+        %hm2 = OpISub %uint %h %u2
+       %obas = OpIMul %uint %b %hm2
+       %oidx = OpIAdd %uint %obas %rm1
+       %ol64 = OpUConvert %ulong %oidx
+         %po = OpInBoundsPtrAccessChain %p_cw_f %out %ol64
+               OpStore %po %acc Aligned 4
+               OpBranch %exit
+       %exit = OpLabel
+               OpReturn
+               OpFunctionEnd

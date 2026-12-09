@@ -18,7 +18,7 @@ from .retrieval import AVIT_DEFAULT_CHECKPOINT, RETRIEVAL_METHODS
 from .runtime import CancelToken, PipelineAborted
 from .sfm import ALGO_CATALOG, backend_availability
 
-COMPUTE_BACKENDS = ("auto", "opencl", "vulkan-spirv", "webgpu", "rocm", "openvino", "directml", "cuda", "cpu")
+from .compute import COMPUTE_BACKENDS  # noqa: E402
 
 
 def build_cli() -> argparse.ArgumentParser:
@@ -66,7 +66,11 @@ def build_cli() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("Compute")
     g.add_argument("--compute-backend", choices=COMPUTE_BACKENDS, default="auto",
-                   help="OpenCL device for kernels; ONNX Runtime execution provider family for neural matchers.")
+                   help="Preferred accelerator family. It selects the OpenCL device and kernel format (OpenCL C or "
+                        "SPIR-V) for vid2sfm's kernels, the ONNX Runtime provider for ONNX matchers, and the torch "
+                        "device for aViT. vid2sfm has no Vulkan compute path: 'vulkan-spirv' means SPIR-V kernels "
+                        "on OpenCL plus ONNX Runtime's WebGPU provider. --list-devices shows what a request "
+                        "resolves to, and the manifest records what ran.")
     g.add_argument("--opencl-device", default="", help="Substring of the OpenCL device/platform name to use.")
 
     g = p.add_argument_group("Keyframes")
@@ -179,20 +183,17 @@ def _print_algos() -> None:
         print(f"{k:<12} {m.spdx:<17} {'yes' if m.commercial_safe else 'NO':<10} {m.paradigm:<20} {avail[k]:<14} {m.provider}")
 
 
-def _print_devices() -> None:
-    from .sharpness import HeterogeneousSharpnessScorer, list_opencl_devices
+def _print_devices(backend: str = "auto", hint: str = "") -> None:
+    from .compute import format_table, gpu_min_elems, probe_devices, resolve_backend
 
-    devs = list_opencl_devices()
-    print("OpenCL devices:" if devs else "OpenCL devices: none (pip install pyopencl + a vendor/PoCL ICD)")
-    for d in devs:
-        print("  " + d)
-    print("Selected for kernels: " + HeterogeneousSharpnessScorer().device_name)
-    try:
-        import onnxruntime as ort
-
-        print("ONNX Runtime providers: " + ", ".join(ort.get_available_providers()))
-    except ImportError:
-        print("ONNX Runtime: not installed")
+    t = probe_devices()
+    print(format_table(t))
+    plan = resolve_backend(backend, hint, t)
+    print(f"\n--compute-backend {backend} resolves to: {plan.summary()}")
+    for n in plan.notes:
+        print("  note: " + n)
+    print(f"Dispatch: kernels below {gpu_min_elems():,} elements stay on the CPU (VID2SFM_GPU_MIN_ELEMS); above it "
+          "the first batch is timed and cross-checked on device and CPU (VID2SFM_DISPATCH=measure|gpu|cpu).")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -202,7 +203,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _print_algos()
         return 0
     if a.list_devices:
-        _print_devices()
+        _print_devices(a.compute_backend, a.opencl_device)
         return 0
     if a.generate_turntable_mat:
         from .turntable import generate_printable_aruco_turntable_svg

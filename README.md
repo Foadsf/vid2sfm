@@ -2,7 +2,7 @@
 
 Monocular video → metric-ready 3D. A keyframe gate (sharpness + GRIC parallax), GRIC/MAGSAC++-verified view graphs, COLMAP 4 / GLOMAP structure-from-motion, a rolling-shutter + focus-breathing bundle adjustment that is only adopted when the data supports it, surface meshing, and export to every common point-cloud, mesh and CAD format at full precision. A turntable mode handles object-on-platter captures (masks, circular pairs, +Z platter frame, ArUco metric scale). **Vid2SfM Studio** is an MVVM PySide6/OpenGL desktop front end for the same engine.
 
-Apache-2.0. Cross-platform (Windows, Linux, macOS), vendor-neutral acceleration first: OpenCL for the sharpness kernel, ONNX Runtime with DirectML/OpenVINO/ROCm/CoreML ahead of CUDA, OpenGL 3.3 core for the viewer.
+Apache-2.0. Cross-platform (Windows, Linux, macOS), vendor-neutral acceleration first: OpenCL (as OpenCL C or SPIR-V) for vid2sfm's own kernels, ONNX Runtime with DirectML/OpenVINO/ROCm/CoreML ahead of CUDA, OpenGL 3.3 core for the viewer. What is accelerated today is listed under [Compute](#compute), including what is not.
 
 ## Install
 
@@ -25,7 +25,7 @@ vid2sfm spin.mp4 --turntable --focal-px 1452    # known intrinsics (pixels at th
 vid2sfm walk.mp4 --focal-mm 4.3 --sensor-width-mm 5.6   # same, from the lens and the sensor's long side
 vid2sfm --generate-turntable-mat mat.svg        # printable A4 ArUco mat (print at 100 %)
 vid2sfm --list-algos                            # engines, SPDX licences, availability
-vid2sfm --list-devices                          # OpenCL devices and ONNX Runtime providers
+vid2sfm --list-devices                          # devices, and what --compute-backend resolves to here
 ```
 
 `vid2sfm --help` documents every option. Useful ones: `--sfm-algo` (default `glomap`), `--readout-fraction` (rolling-shutter readout as a fraction of the frame time, 0 = global shutter), `--breathing auto|on|off`, `--mesher auto|openmvs|poisson|alpha|none`, `--metric-scale` / `--metric-unit`, `--json-progress` for machine-readable progress, `--force` to ignore the stage cache. Ctrl+C aborts cleanly and kills child process trees.
@@ -33,6 +33,30 @@ vid2sfm --list-devices                          # OpenCL devices and ONNX Runtim
 **Known intrinsics.** `--focal-px` (or `--focal-mm` with `--sensor-width-mm`, plus optional `--principal-point CX,CY`) writes the camera into COLMAP's database as a focal prior, keeps the focal fixed in COLMAP and GLOMAP mapping, and turns `--breathing auto` off (a known focal is a fixed-focus claim; `--breathing on` still overrides). Distortion is still estimated. Use it whenever the video alone cannot determine the focal length, above all for a single-ring turntable without the ArUco mat: on the synthetic turntable it cuts the rotation error from 8.1° to 0.006° and the structure error 350-fold. External `glomap`/OpenMVG/AliceVision binaries receive the prior in the database but cannot be told to hold it; the log says so. Exit codes: 0 ok, 1 error, 3 licence gate, 130 aborted.
 
 Output folder: `pointclouds/cloud.{ply,pcd,las,laz,e57,xyz}`, `meshes/model.{step,glb,gltf,obj,ply,stl,3mf,dae,off,vtk,x3d}`, `sparse/` (COLMAP binary model), `manifest.json` (input SHA-256, full config, keyframe/SfM/BA/surface reports, frame and unit, every file written and every format skipped with the reason), and `_work/` (frames, database, stage cache).
+
+## Compute
+
+`vid2sfm/compute.py` keeps one table of the accelerators vid2sfm can reach, and resolves `--compute-backend` against it. The manifest's `compute` section records what actually ran, with a note for everything that was asked for but is not available; `--list-devices --compute-backend X` shows the same before a run. There are three stacks:
+
+| Stack | Used for | Devices |
+|---|---|---|
+| vid2sfm kernels | keyframe sharpness | OpenCL, as OpenCL C built by the driver (fp64 accumulation where `cl_khr_fp64` exists) or as the SPIR-V module `vid2sfm/kernels/tenengrad_f32.spv` on devices that accept IL |
+| ONNX Runtime | ONNX feature matchers | whichever execution providers are installed |
+| PyTorch | aViT retrieval, VGGT | cuda / xpu / mps / cpu, as the torch build allows |
+
+There is no Vulkan compute path. `vulkan-spirv` remains a request name: it prefers a SPIR-V-capable OpenCL device and ONNX Runtime's WebGPU provider, and the run log says so. The SPIR-V kernel is hand-written assembly (`.spvasm`), assembled and validated for OpenCL 1.2 and 2.2 by `tools/build_kernels.py` with SPIRV-Tools, so no OpenCL C → SPIR-V compiler is needed. Writing SPIR-V directly is the approach of the Octave AOT compiler design.
+
+Dispatch follows that design's runtime tiers. Batches below `VID2SFM_GPU_MIN_ELEMS` (65,536) stay on the CPU. Above that, the first batch runs on both the device and the CPU: the faster one is kept, and the results must agree to 1e-4 or the device is dropped for the run (`VID2SFM_DISPATCH=measure|gpu|cpu` overrides). Each keyframe window is scored in one launch, and the device buffers persist between launches.
+
+On this laptop, for three 1920 × 1080 frames:
+
+| Path | Time per batch | Max difference vs CPU |
+|---|---|---|
+| NVIDIA RTX A2000, OpenCL C, fp64 | 10–22 ms | 3.6e-15 |
+| Intel UHD, SPIR-V, fp32 | 35 ms | 1.4e-8 |
+| NumPy/OpenCV CPU | 145 ms | (reference) |
+
+Still on the CPU: bundle adjustment (SciPy), meshing, completion carving and MAGSAC/GRIC.
 
 ## Pair retrieval
 
@@ -86,7 +110,7 @@ Every stage is cached under a content hash of its inputs and configuration.
 
 ## Verification
 
-`pytest -m "not slow"` runs 39 tests in about a minute; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
+`pytest -m "not slow"` runs 55 tests in about two minutes; `pytest -m slow` adds two end-to-end runs on rendered videos with ground truth (orbit, and turntable with known focal; about 7 minutes).
 
 - **Design-document oracles**: GRIC disambiguates turntable vs static background; pure rotation is rejected (with a positive control); RS + breathing BA converges below 0.15 px; a global-shutter model cannot explain RS data.
 - **Rolling-shutter selection**: on a hand-held-style orbit the RS model is adopted for RS-rendered data and rejected for the same scene rendered global-shutter (same noise).
@@ -102,7 +126,7 @@ Every stage is cached under a content hash of its inputs and configuration.
 
 - **Scan-completion package**: on a synthetic room with an occluder, the volume marks the walls occupied, the space in front free and the occluder's shadow unknown; `transforms.json` reproduces COLMAP's projection exactly; a stand-in completion tool's output is labelled observed / generated / conflict correctly, and a tool that writes nothing fails loudly. Against sim3d ground truth, 1.55 % of the true surface falls in "free" voxels at the default 128-voxel resolution (5.8 % at 32). A z-buffer over sparse points or the mesh interpolated from them raised that to 26–32 %, which is why it now runs on dense MVS points only. On the phone footage the measured mesh, fed back as if it were a completion, comes back 100 % observed. With sparse SfM alone most of the volume stays unknown (94 % on the sim3d scene); dense MVS adds much more free-space evidence.
 
-Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), and metric accuracy on real footage (no ground truth). IREE/SPIR-V compilation from the design document is not implemented; the OpenCL kernel accepts a pre-built SPIR-V module through `HeterogeneousSharpnessScorer(spirv_path=...)`.
+Not verified here: OpenMVS, Brush/OpenSplat, OpenMVG, AliceVision, VGGT and the neural adapters (their binaries/packages were not installed), the ONNX LightGlue matcher (no model file), GenComplete itself (unreleased), and metric accuracy on real footage (no ground truth). IREE compilation from the design document is not implemented; SPIR-V is hand-assembled instead (see Compute). Not tested here: AMD, Apple and ARM OpenCL drivers, and ONNX Runtime GPU providers (only the CPU provider is installed).
 
 ## Deviations from the design document
 
