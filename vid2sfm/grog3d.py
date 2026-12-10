@@ -155,7 +155,9 @@ def initial_scale(samples: np.ndarray, ref_points: np.ndarray, max_angle: float 
     tree = cKDTree(smp / d_s[:, None])
     k = min(32, len(smp))
     dist, idx = tree.query(pts / d_p[:, None], k=k, distance_upper_bound=max_angle)
-    dist, idx = np.atleast_2d(dist), np.atleast_2d(idx)
+    # cKDTree.query with k == 1 returns 1-D arrays; reshape to (N, k) explicitly — np.atleast_2d
+    # would give (1, N) and collapse the per-point minimum across all points.
+    dist, idx = np.asarray(dist).reshape(-1, k), np.asarray(idx).reshape(-1, k)
     hit = np.isfinite(dist)
     depth = np.where(hit, d_s[np.minimum(idx, len(smp) - 1)], np.inf).min(axis=1)
     ok = np.isfinite(depth) & (depth > 0)
@@ -222,7 +224,10 @@ def build_command(template: str, images: Sequence[Path], subs: Dict[str, str]) -
         if p == _IMAGES_TOKEN:
             cmd.extend(str(x) for x in images)
         elif _IMAGES_TOKEN in p:
-            cmd.append(p.replace(_IMAGES_TOKEN, " ".join(str(x) for x in images)))
+            raise ValueError(
+                f"{{images}} must be a standalone token in the Grog3D command template (got {p!r}); "
+                "put a space around it so each view becomes its own argument, e.g. "
+                "'grog3d {images} --out {output}'")
         else:
             cmd.append(p)
     return cmd

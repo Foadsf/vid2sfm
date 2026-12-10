@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,7 +99,7 @@ def main() -> int:
 
         # Which GPU architectures the compiled extensions carry (the Space builds for its own GPU).
         arch = subprocess.run(
-            f"for f in $(find {env_dir}/lib -name '*.so' -path '*site-packages*' | grep -Ei "
+            f"for f in $(find {shlex.quote(str(env_dir))}/lib -name '*.so' -path '*site-packages*' | grep -Ei "
             f"'cumesh|flex_gemm|trellis2|nvdiffrast|flash_attn'); do echo \"$(basename $f): $(cuobjdump --list-elf $f "
             f"2>/dev/null | grep -o 'sm_[0-9a-z]*' | sort -u | tr '\\n' ' ')\"; done",
             shell=True, capture_output=True, text=True).stdout.strip()
@@ -139,7 +140,9 @@ def main() -> int:
     report["total_s"] = round(time.time() - t0, 1)
     (work / "report.json").write_text(json.dumps(report, indent=2))
     with zipfile.ZipFile(work / "grog3d_out.zip", "w", zipfile.ZIP_DEFLATED) as z:
-        for p in [work / "report.json", work / "job.log"]:
+        # Only report.json is zipped: this script never writes a job.log (its progress goes to stdout),
+        # so listing one here would silently omit it.
+        for p in [work / "report.json"]:
             if p.is_file():
                 z.write(p, p.name)
         out = work / "out"

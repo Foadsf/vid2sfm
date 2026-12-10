@@ -50,6 +50,11 @@ def _kill_tree(proc: subprocess.Popen) -> None:
     try:
         proc.wait(timeout=3.0)
     except subprocess.TimeoutExpired:
+        if os.name != "nt":
+            try:  # the direct child is already dead or ignoring SIGTERM; kill the whole group
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
         proc.kill()
 
 
@@ -97,7 +102,15 @@ def split_command_template(template: str, **subs: str) -> list:
     parts = shlex.split(template, posix=posix)
     if not posix:
         parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts]
-    return [p.format(**subs) for p in parts]
+    out = []
+    for p in parts:
+        try:
+            out.append(p.format(**subs))
+        except (KeyError, ValueError, IndexError) as exc:
+            raise ValueError(
+                f"invalid command template token {p!r}: {exc}; only these placeholders are known: "
+                f"{', '.join(sorted(subs))} — write a literal '{{' or '}}' as '{{{{' or '}}}}'") from exc
+    return out
 
 
 def which(*names: str) -> Optional[str]:
@@ -139,7 +152,12 @@ class DAGCheckpoint:
     def run_stage(self, name: str, payload: object, fn: Callable[[], Dict[str, object]]) -> Dict[str, object]:
         marker = self.marker(name, payload)
         if marker.is_file():
-            return json.loads(marker.read_text(encoding="utf-8"))
+            try:
+                return json.loads(marker.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                # A truncated / corrupt marker (killed run, disk error) must not brick the pipeline:
+                # drop it and recompute the stage.
+                marker.unlink(missing_ok=True)
         result = fn()
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")

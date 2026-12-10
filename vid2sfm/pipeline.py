@@ -200,6 +200,11 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
                 "decoded_frames": [len(r) for r in rings], "sharpness_dispatch": scorer.report()}
 
     kf = dag.run_stage("01_keyframes", s1_key, _stage1)
+    if s1_cached and not all((kf_dir / n).is_file() for n in kf["keyframes"]):  # type: ignore[arg-type]
+        # The marker says the stage is cached, but a keyframe file was deleted since; later stages
+        # would fail on the missing file, so drop the marker and recompute the stage once.
+        dag.marker("01_keyframes", s1_key).unlink(missing_ok=True)
+        kf = dag.run_stage("01_keyframes", s1_key, _stage1)
     diags = [diag_from_dict(d) for d in kf["diagnostics"]]  # type: ignore[union-attr]
     if s1_cached:
         for d in diags:

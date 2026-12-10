@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 import numpy as np
-from scipy.spatial import Delaunay, cKDTree
+from scipy.spatial import Delaunay, QhullError, cKDTree
 
 
 def taubin_smooth_and_curvature(vertices: np.ndarray, faces: np.ndarray, taubin_iters: int = 5,
@@ -66,7 +66,12 @@ def reconstruct_nonconvex_alpha_mesh(xyz: np.ndarray, rgb_u8: Optional[np.ndarra
     d, _ = cKDTree(pts).query(pts, k=min(7, n))
     h_med = float(np.median(d[:, 1:]))
     alpha_r = max(h_med * alpha_multiplier, 1e-9)
-    simp = Delaunay(pts, qhull_options="Qbb Qc Qz Q12").simplices
+    try:
+        simp = Delaunay(pts, qhull_options="Qbb Qc Qz Q12").simplices
+    except QhullError:
+        # A coplanar / collinear cloud does not span 3-D, so no tetrahedra exist; there is no surface
+        # to extract. Return an empty mesh (same shape as the n < 5 early return) instead of dying.
+        return pts, np.zeros((0, 3), np.int64), np.full((n, 3), 0.75, np.float32), np.zeros(n, np.float32)
     max_e2 = np.zeros(len(simp))
     for a, b in ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)):
         diff = pts[simp[:, a]] - pts[simp[:, b]]

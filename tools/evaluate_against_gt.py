@@ -26,6 +26,8 @@ def point_to_quads(P: np.ndarray, quads: list) -> np.ndarray:
         q = np.asarray(q, float)
         o, a, b = q[0], q[1] - q[0], q[3] - q[0]
         n = np.cross(a, b)
+        if np.linalg.norm(n) == 0.0 or a @ a == 0.0 or b @ b == 0.0:
+            continue  # degenerate (zero-area) quad: no surface to measure against
         n /= np.linalg.norm(n)
         rel = P - o
         u = np.clip(rel @ a / (a @ a), 0, 1)
@@ -38,13 +40,20 @@ def point_to_quads(P: np.ndarray, quads: list) -> np.ndarray:
 def evaluate(out_dir: Path, gt_path: Path, model_subdir: str = "_work/sfm/sparse_rs_refined") -> dict:
     gt = json.loads(Path(gt_path).read_text(encoding="utf-8"))
     cams, ims, pts = read_colmap_binary_model(Path(out_dir) / model_subdir)
-    dag = sorted((Path(out_dir) / "_work" / "_dag").glob("01_keyframes_*.done.json"))[-1]
+    markers = sorted((Path(out_dir) / "_work" / "_dag").glob("01_keyframes_*.done.json"))
+    if not markers:
+        raise FileNotFoundError(f"no 01_keyframes_*.done.json markers under {out_dir}/_work/_dag "
+                                "(was the pipeline run on this output directory?)")
+    dag = markers[-1]
     diags = json.loads(dag.read_text(encoding="utf-8"))["diagnostics"]
     t_of = {d["filename"]: d["time_sec"] for d in diags if d["accepted_3d"]}
     fps = gt["fps"]
     src, dst, rot_err = [], [], []
     R_est, R_gt = [], []
     for im in ims.values():
+        if im.name not in t_of:
+            raise ValueError(f"image {im.name!r} is in the model but has no accepted keyframe in "
+                             f"{dag.name}: the keyframe diagnostics and the model disagree")
         k = int(round(t_of[im.name] * fps))
         k = min(max(k, 0), len(gt["poses"]) - 1)
         g = gt["poses"][k]
@@ -74,9 +83,12 @@ def evaluate(out_dir: Path, gt_path: Path, model_subdir: str = "_work/sfm/sparse
         d = np.abs(trimesh.proximity.signed_distance(mesh, P)) if len(P) else np.array([np.nan])
     else:
         d = np.array([np.nan])
+    ate_rmse = float(np.sqrt(np.mean(ate ** 2))) if len(ate) else float("nan")
+    # A zero-extent trajectory has no scale to normalise by; report infinity, not a crash.
+    ate_pct = float("inf") if extent == 0.0 else float(100 * ate_rmse / extent)
     return {
         "registered": len(ims), "keyframes": len(t_of), "points": len(pts), "sim3_scale": s,
-        "ate_rmse": float(np.sqrt(np.mean(ate ** 2))), "ate_rmse_pct_of_extent": float(100 * np.sqrt(np.mean(ate ** 2)) / extent),
+        "ate_rmse": ate_rmse, "ate_rmse_pct_of_extent": ate_pct,
         "rot_err_deg_median": float(np.median(rot_err)), "rot_err_deg_max": float(np.max(rot_err)),
         "focal_err_pct_median": float(100 * np.median(np.abs(np.array(f_est) - f_true)) / f_true),
         "point_surface_err_median": float(np.nanmedian(d)), "point_surface_err_p90": float(np.nanpercentile(d, 90)),

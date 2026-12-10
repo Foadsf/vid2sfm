@@ -263,6 +263,9 @@ def _export_step_native(vertices: np.ndarray, faces: np.ndarray, path: Path, uni
         return nid[0]
 
     ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    if unit not in ("mm", "m"):
+        raise ValueError(f"STEP export needs a metric unit ('mm' or 'm'), got {unit!r}: an up-to-scale "
+                         "Sim(3) model must not be labelled as metres")
     is_mm = unit == "mm"
     app = add("APPLICATION_CONTEXT('automotive design')")
     add(f"APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{app})")
@@ -297,6 +300,8 @@ def _export_step_native(vertices: np.ndarray, faces: np.ndarray, path: Path, uni
         lp = add(f"POLY_LOOP('',(#{pt_ids[a]},#{pt_ids[b]},#{pt_ids[c]}))")
         fb = add(f"FACE_OUTER_BOUND('',#{lp},.T.)")
         face_ids.append(add(f"FACE_SURFACE('',(#{fb}),#{pl},.T.)"))
+    if not face_ids:
+        raise ValueError("STEP export: mesh has no non-degenerate faces, refusing to write an empty shell")
     shell = add("OPEN_SHELL('',(" + ",".join(f"#{i}" for i in face_ids) + "))")
     sbsm = add(f"SHELL_BASED_SURFACE_MODEL('',(#{shell}))")
     origin = add("CARTESIAN_POINT('',(0.,0.,0.))")
@@ -349,7 +354,11 @@ def export_mesh_suite(vertices: np.ndarray, faces: np.ndarray, colors: Optional[
         dst = mesh_dir / f"{stem}.{fmt}"
         try:
             if fmt == "step":
-                writer = export_step(v, f, dst, unit="mm" if unit == "mm" else "unitless")
+                if unit not in ("mm", "m"):
+                    skipped["step"] = (f"non-metric model (unit {unit!r}): STEP needs metric units; "
+                                       "use --metric-scale / --metric-unit first")
+                    continue
+                writer = export_step(v, f, dst, unit=unit)
                 written.append(str(dst))
                 if writer.startswith("native"):
                     skipped["step-note"] = "OCP not installed: wrote native AP214 faceted B-rep"
@@ -394,7 +403,11 @@ def gaussian_ply_to_splat(ply_path: Path, splat_path: Path) -> int:
     rgb = np.column_stack([0.5 + sh0 * v["f_dc_0"], 0.5 + sh0 * v["f_dc_1"], 0.5 + sh0 * v["f_dc_2"]])
     a = 1.0 / (1.0 + np.exp(-v["opacity"]))
     rot = np.column_stack([v["rot_0"], v["rot_1"], v["rot_2"], v["rot_3"]])
-    rot /= np.linalg.norm(rot, axis=1, keepdims=True)
+    # Quaternions are (w, x, y, z); a zero-norm row has no rotation — substitute the identity
+    # instead of dividing by zero and writing NaN bytes into the .splat file.
+    norms = np.linalg.norm(rot, axis=1, keepdims=True)
+    rot = rot / np.maximum(norms, 1e-12)
+    rot[norms[:, 0] < 1e-12] = np.array([1.0, 0.0, 0.0, 0.0])
     order = np.argsort(-(sc.prod(axis=1) * a))
     rec = np.empty(len(order), dtype=[("p", "<f4", 3), ("s", "<f4", 3), ("c", "u1", 4), ("r", "u1", 4)])
     rec["p"] = np.column_stack([v["x"], v["y"], v["z"]])[order]

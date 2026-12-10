@@ -370,6 +370,8 @@ def label_provenance(vertices: np.ndarray, observed_xyz: np.ndarray, vol: Observ
     v = np.asarray(vertices, np.float64)
     if not len(v):
         return np.zeros(0, np.uint8)
+    if not len(np.asarray(observed_xyz, np.float64)):
+        return np.full(len(v), GENERATED, np.uint8)  # nothing was observed: nothing can be OBSERVED or CONFLICT
     dist, _ = cKDTree(observed_xyz).query(v, k=1, distance_upper_bound=tol * 1.0001)
     out = np.full(len(v), GENERATED, np.uint8)
     near = np.isfinite(dist)

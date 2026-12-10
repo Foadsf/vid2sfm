@@ -98,6 +98,8 @@ def probe_video(video: Path) -> VideoMetadata:
 def extract_frames(video: Path, out_dir: Path, fps_cap: float, meta: VideoMetadata,
                    cancel: Optional[CancelToken] = None, on_log: Optional[Callable[[str], None]] = None) -> List[Path]:
     out_dir = Path(out_dir)
+    if fps_cap <= 0:
+        raise ValueError(f"fps_cap must be positive (got {fps_cap})")
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)

@@ -56,48 +56,69 @@ Model = Tuple[Dict[int, BinCamera], Dict[int, BinImage], Dict[int, BinPoint3D]]
 _INVALID_P3D = np.uint64(18446744073709551615)  # COLMAP kInvalidPoint3DId (uint64 max)
 
 
+def _read_exact(f, n: int, what: str) -> bytes:
+    """Read exactly `n` bytes or raise a descriptive error (truncated model file)."""
+    data = f.read(n)
+    if len(data) != n:
+        raise ValueError(f"truncated COLMAP model: expected {n} bytes for {what}, got {len(data)}")
+    return data
+
+
+def _unpack(fmt: str, f, what: str):
+    return struct.unpack(fmt, _read_exact(f, struct.calcsize(fmt), what))
+
+
 def read_colmap_binary_model(model_dir: Path) -> Model:
     model_dir = Path(model_dir)
     cameras: Dict[int, BinCamera] = {}
     with (model_dir / "cameras.bin").open("rb") as f:
-        (num_cams,) = struct.unpack("<Q", f.read(8))
+        (num_cams,) = _unpack("<Q", f, "cameras.bin header (camera count)")
         for _ in range(num_cams):
-            cid, mid, w, h = struct.unpack("<iiQQ", f.read(24))
+            cid, mid, w, h = _unpack("<iiQQ", f, "cameras.bin camera header")
+            if mid not in CAMERA_MODEL_NUM_PARAMS:
+                raise ValueError(f"cameras.bin: unknown camera model id {mid} for camera {cid}")
             n_p = CAMERA_MODEL_NUM_PARAMS[mid]
-            params = np.frombuffer(f.read(8 * n_p), dtype="<f8").astype(np.float64)
+            params = np.frombuffer(_read_exact(f, 8 * n_p, f"cameras.bin params of camera {cid}"),
+                                   dtype="<f8").astype(np.float64)
             cameras[cid] = BinCamera(cid, mid, int(w), int(h), params)
 
     images: Dict[int, BinImage] = {}
     with (model_dir / "images.bin").open("rb") as f:
-        (num_imgs,) = struct.unpack("<Q", f.read(8))
+        (num_imgs,) = _unpack("<Q", f, "images.bin header (image count)")
         for _ in range(num_imgs):
-            (iid,) = struct.unpack("<I", f.read(4))
-            qvec = np.frombuffer(f.read(32), dtype="<f8").astype(np.float64)
-            tvec = np.frombuffer(f.read(24), dtype="<f8").astype(np.float64)
-            (cid,) = struct.unpack("<I", f.read(4))
+            (iid,) = _unpack("<I", f, "images.bin image id")
+            qvec = np.frombuffer(_read_exact(f, 32, f"images.bin qvec of image {iid}"),
+                                 dtype="<f8").astype(np.float64)
+            tvec = np.frombuffer(_read_exact(f, 24, f"images.bin tvec of image {iid}"),
+                                 dtype="<f8").astype(np.float64)
+            (cid,) = _unpack("<I", f, f"images.bin camera id of image {iid}")
             chars = bytearray()
             while True:
                 ch = f.read(1)
                 if ch in (b"\x00", b""):
                     break
                 chars.extend(ch)
-            (n_pts,) = struct.unpack("<Q", f.read(8))
-            raw = np.frombuffer(f.read(24 * n_pts), dtype=[("x", "<f8"), ("y", "<f8"), ("p3d", "<u8")])
+            (n_pts,) = _unpack("<Q", f, f"images.bin point count of image {iid}")
+            raw = np.frombuffer(_read_exact(f, 24 * n_pts, f"images.bin points of image {iid}"),
+                                dtype=[("x", "<f8"), ("y", "<f8"), ("p3d", "<u8")])
             xys = np.column_stack([raw["x"], raw["y"]]).astype(np.float64) if n_pts else np.zeros((0, 2))
             p3d = raw["p3d"].copy()
             ids = np.where(p3d == _INVALID_P3D, -1, p3d.astype(np.int64)).astype(np.int64)
-            images[iid] = BinImage(iid, qvec, tvec, cid, chars.decode("utf-8"), xys, ids)
+            # A non-UTF-8 name is corrupt input, but it must not block reading the rest of the model.
+            images[iid] = BinImage(iid, qvec, tvec, cid, chars.decode("utf-8", errors="replace"), xys, ids)
 
     points3D: Dict[int, BinPoint3D] = {}
     with (model_dir / "points3D.bin").open("rb") as f:
-        (num_p3d,) = struct.unpack("<Q", f.read(8))
+        (num_p3d,) = _unpack("<Q", f, "points3D.bin header (point count)")
         for _ in range(num_p3d):
-            (pid,) = struct.unpack("<Q", f.read(8))
-            xyz = np.frombuffer(f.read(24), dtype="<f8").astype(np.float64)
-            rgb = np.frombuffer(f.read(3), dtype=np.uint8).copy()
-            (err,) = struct.unpack("<d", f.read(8))
-            (t_len,) = struct.unpack("<Q", f.read(8))
-            trk = np.frombuffer(f.read(8 * t_len), dtype=[("iid", "<u4"), ("idx", "<u4")])
+            (pid,) = _unpack("<Q", f, "points3D.bin point id")
+            xyz = np.frombuffer(_read_exact(f, 24, f"points3D.bin xyz of point {pid}"),
+                                dtype="<f8").astype(np.float64)
+            rgb = np.frombuffer(_read_exact(f, 3, f"points3D.bin rgb of point {pid}"), dtype=np.uint8).copy()
+            (err,) = _unpack("<d", f, f"points3D.bin error of point {pid}")
+            (t_len,) = _unpack("<Q", f, f"points3D.bin track length of point {pid}")
+            trk = np.frombuffer(_read_exact(f, 8 * t_len, f"points3D.bin track of point {pid}"),
+                                dtype=[("iid", "<u4"), ("idx", "<u4")])
             points3D[int(pid)] = BinPoint3D(int(pid), xyz, rgb, float(err), trk["iid"].copy(), trk["idx"].copy())
     return cameras, images, points3D
 
@@ -116,6 +137,12 @@ def write_colmap_binary_model(
     with (model_dir / "cameras.bin").open("wb") as f:
         f.write(struct.pack("<Q", len(cameras)))
         for c in cameras.values():
+            if c.model_id not in CAMERA_MODEL_NUM_PARAMS:
+                raise ValueError(f"cannot write camera {c.camera_id}: unknown camera model id {c.model_id}")
+            n_p = CAMERA_MODEL_NUM_PARAMS[c.model_id]
+            if len(np.asarray(c.params)) != n_p:
+                raise ValueError(f"cannot write camera {c.camera_id}: model {c.model_id} needs {n_p} params, "
+                                 f"got {len(np.asarray(c.params))}")
             f.write(struct.pack("<iiQQ", c.camera_id, c.model_id, c.width, c.height))
             f.write(np.asarray(c.params, dtype="<f8").tobytes())
 

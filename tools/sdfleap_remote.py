@@ -114,7 +114,7 @@ def main() -> int:
             "--scan", scan, "--config", f"configs/{a.config}", "--out", out], cwd=repo,
            env={**env, "PYTHONUNBUFFERED": "1"})
         report["reconstruct_s"] = round(time.time() - t, 1)
-        report["outputs"] = sorted(str(p.relative_to(out)) for p in out.iterdir())
+        report["outputs"] = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
         say(f"reconstruct finished in {report['reconstruct_s']} s: {report['outputs']}")
         status = "DONE"
     except BaseException as exc:  # noqa: BLE001 - record any failure, including SystemExit
@@ -129,9 +129,9 @@ def main() -> int:
         z.write(work / "report.json", "report.json")
         out = work / "out"
         if out.is_dir():
-            for p in sorted(out.iterdir()):
+            for p in sorted(out.rglob("*")):
                 if p.is_file() and (p.suffix == ".ply" or p.suffix == ".png" or p.suffix == ".json"):
-                    z.write(p, "out/" + p.name)
+                    z.write(p, "out/" + str(p.relative_to(out)))
     (work / status).write_text(json.dumps(report))
     return 0 if status == "DONE" else 1
 

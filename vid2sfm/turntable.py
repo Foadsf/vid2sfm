@@ -237,6 +237,8 @@ def generate_turntable_masks(frame_paths: Sequence[Path], work_dir: Path, bg_pla
     for fp in frame_paths:
         fp = Path(fp)
         bgr = cv2.imread(str(fp), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise RuntimeError(f"Unreadable frame: {fp}")
         solid, colmap, glare = compute_turntable_mask(bgr, bg, hull, fg_diff_thresh, mask_dilation_px, filter_specular)
         fg_r.append(np.count_nonzero(solid) / solid.size)
         sp_r.append(np.count_nonzero(glare) / max(1, np.count_nonzero(solid)))
