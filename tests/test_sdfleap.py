@@ -13,8 +13,8 @@ from test_completion import H, W, scene  # noqa: F401  (fixture)
 from vid2sfm.colmap_io import write_colmap_binary_model
 from vid2sfm.completion import GENERATED, OBSERVED
 from vid2sfm.geometry import qvec_to_rotmat
-from vid2sfm.sdfleap import (common_camera, export_sdfleap_scan, import_sdfleap, pinhole_k, read_text_model,
-                             write_single_camera_model)
+from vid2sfm.sdfleap import (cluster_decimate, common_camera, export_sdfleap_scan, import_sdfleap, memmap_ply,
+                             pinhole_k, ply_header, read_text_model, write_single_camera_model)
 
 
 def _consistent_model(store, out: Path, cameras=None):
@@ -88,6 +88,10 @@ def test_export_writes_a_scan_sdfleap_can_read(scene, tmp_path):  # noqa: F811
         x = K @ (R @ np.array(p[1:4], float) + t)
         np.testing.assert_allclose(o[0, :2].astype(float), x[:2] / x[2], atol=1e-3)
     assert "reconstruct.py" in doc["command"] and json.loads((out / "sdfleap" / "scan.json").read_text())
+    import zipfile                                                            # what sdfleap_remote.py unpacks
+    names = set(zipfile.ZipFile(doc["archive"]).namelist())
+    assert {"sparse/0/cameras.txt", "sparse/0/images.txt", "sparse/0/points3D.txt"} <= names
+    assert {f"images/{p.name}" for p in (scan / "images").iterdir()} <= names
 
 
 def test_turntable_masks_become_alpha_in_the_scan_camera(scene, tmp_path):  # noqa: F811
@@ -120,3 +124,27 @@ def test_import_labels_poisson_closure_and_rejects_a_foreign_mesh(scene, tmp_pat
     assert set(rec["p"][:-3]) == {OBSERVED} and list(rec["p"][-3:]) == [GENERATED] * 3
     trimesh.Trimesh(v + [3.0, 0, 0], f, process=False).export(tmp_path / "far.ply")   # another frame
     assert import_sdfleap(scene, out, tmp_path / "far.ply", resolution=48)["status"] == "rejected"
+
+
+def test_an_oversized_mesh_is_decimated_from_disk_and_still_agrees(scene, tmp_path):  # noqa: F811
+    import trimesh
+
+    v, f = scene.mesh_vertices, scene.mesh_faces
+    for _ in range(5):
+        v, f = trimesh.remesh.subdivide(v, f)
+    cell = float(np.ptp(v, axis=0).max()) / 32
+    trimesh.Trimesh(v, f, process=False).export(tmp_path / "dense.ply")
+    _, nv, nf, plain = ply_header(tmp_path / "dense.ply")
+    assert plain and nv == len(v) and nf == len(f)
+    mv, mf = memmap_ply(tmp_path / "dense.ply")
+    assert np.allclose(mv, v, atol=1e-6) and np.array_equal(mf["i"], f)
+    dv, df = cluster_decimate(mv, mf, cell, v.min(0), chunk=1000)   # chunking must not change the result
+    dv2, df2 = cluster_decimate(v, f, cell, v.min(0))
+    assert np.allclose(dv, dv2) and np.array_equal(df, df2)
+    assert len(df) < len(f) / 2 and df.min() >= 0 and df.max() < len(dv)
+    from scipy.spatial import cKDTree
+    assert cKDTree(v).query(dv)[0].max() < cell * np.sqrt(3)            # every cluster centre stays near the surface
+    res = import_sdfleap(scene, tmp_path / "out", tmp_path / "dense.ply", resolution=48, max_faces=len(f) // 8)
+    assert res["status"] == "done" and res["decimation"]["decimated"]
+    assert res["faces"] <= len(f) // 8 and res["agreement"]["within_tolerance"] > 0.9
+    assert res["agreement"]["measured_on"] == "full-resolution vertices"

@@ -11,6 +11,7 @@ so this module writes the scan SDFleap reads directly:
     <output>/sdfleap/scan/images/      undistorted keyframes (RGBA with the object mask as alpha in turntable mode)
     <output>/sdfleap/scan/sparse/0/    TEXT COLMAP model, ONE shared PINHOLE camera (SDFleap rejects anything else)
     <output>/sdfleap/scan.json         what was written, the config to use and the command line
+    <output>/sdfleap/scan.zip          the scan as one archive, for tools/sdfleap_remote.py on a GPU VM
 
 SDFleap accepts only one distortion-free camera.  pycolmap's undistorter removes the lens model; frames whose
 undistorted intrinsics still differ (per-frame focal "breathing") are resampled to a common camera with the exact
@@ -206,8 +207,17 @@ def export_sdfleap_scan(store: MutableSceneStore, out_dir: Path, masks: str = "a
            "unit": store.unit_name, "licence": SDFLEAP_LICENCE,
            "command": SDFLEAP_COMMAND.format(scan=scan.as_posix(), config=cfg, out=(work / "result").as_posix()),
            "notes": ["rolling-shutter models are exported at the mid-row pose; SDFleap assumes a global shutter"]}
-    (work / "scan.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
     shutil.rmtree(text, ignore_errors=True)
+    # the same scan as one archive (images/ and sparse/ at its root) for tools/sdfleap_remote.py on a GPU VM
+    import zipfile
+
+    zpath = work / "scan.zip"
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+        for p in sorted(scan.rglob("*")):
+            if p.is_file():
+                z.write(p, p.relative_to(scan).as_posix())
+    doc["archive"] = str(zpath)
+    (work / "scan.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
     if log:
         log(f"[SDFLEAP] scan: {stats['images']} images, one PINHOLE camera {w}x{h} ({stats['cameras_in']} merged, "
             f"{resampled} resampled), {masked} masked; config {cfg} -> {scan}")
@@ -215,6 +225,112 @@ def export_sdfleap_scan(store: MutableSceneStore, out_dir: Path, masks: str = "a
 
 
 # --------------------------------------------------------------------------- import
+
+def ply_header(path: Path) -> Tuple[int, int, int, bool]:
+    """(header bytes, vertex count, face count, True if the file is the plain layout `memmap_ply` reads)."""
+    nv = nf = 0
+    props: List[bytes] = []
+    plain = False
+    with open(path, "rb") as fh:
+        first = fh.readline()
+        off = len(first)
+        if first.strip() != b"ply":
+            return 0, 0, 0, False
+        while True:
+            line = fh.readline()
+            if not line:
+                return 0, 0, 0, False
+            off += len(line)
+            tok = line.split()
+            if tok[:1] == [b"format"]:
+                plain = tok[1] == b"binary_little_endian"
+            elif tok[:2] == [b"element", b"vertex"]:
+                nv = int(tok[2])
+            elif tok[:2] == [b"element", b"face"]:
+                nf = int(tok[2])
+            elif tok[:1] == [b"property"]:
+                props.append(b" ".join(tok[1:]))
+            elif tok[:1] == [b"end_header"]:
+                break
+    plain = plain and props == [b"float x", b"float y", b"float z", b"list uchar int vertex_indices"]
+    return off, nv, nf, plain
+
+
+def memmap_ply(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    """Vertices (n, 3) float32 and the packed face records of a binary x/y/z + triangle PLY, without reading it."""
+    off, nv, nf, plain = ply_header(path)
+    if not plain:
+        raise ValueError(f"{path}: not a binary little-endian x/y/z + face-list PLY")
+    v = np.memmap(path, np.float32, "r", off, (nv, 3))
+    rec = np.dtype([("n", "u1"), ("i", "<i4", (3,))])  # numpy packs this: 13 bytes, as written
+    f = np.memmap(path, rec, "r", off + 12 * nv, (nf,))
+    return v, f
+
+
+def cluster_decimate(vertices: np.ndarray, faces: np.ndarray, cell: float, origin: np.ndarray,
+                     chunk: int = 4_000_000) -> Tuple[np.ndarray, np.ndarray]:
+    """Vertex clustering (Rossignac-Borrel): one vertex per occupied grid cell, at the mean of its vertices;
+    triangles that collapse are dropped and duplicates removed.  Streams over memmapped arrays in chunks, so a
+    mesh far larger than memory can be reduced.  `faces` holds (n, 3) indices or packed PLY face records."""
+    n = len(vertices)
+    origin = np.asarray(origin, np.float64)
+    q = np.empty((n, 3), np.int32)
+    for s in range(0, n, chunk):
+        q[s:s + chunk] = np.floor((np.asarray(vertices[s:s + chunk], np.float64) - origin) / cell)
+    q -= q.min(0)
+    dims = q.max(0).astype(np.int64) + 1
+    key = (q[:, 0].astype(np.int64) * dims[1] + q[:, 1]) * dims[2] + q[:, 2]
+    del q
+    _, inv = np.unique(key, return_inverse=True)
+    del key
+    inv = inv.astype(np.int32 if n < 2 ** 31 else np.int64).ravel()
+    m = int(inv.max()) + 1
+    cnt = np.bincount(inv, minlength=m).astype(np.float64)
+    out_v = np.empty((m, 3), np.float64)
+    for k in range(3):
+        acc = np.zeros(m, np.float64)
+        for s in range(0, n, chunk):
+            acc += np.bincount(inv[s:s + chunk], np.asarray(vertices[s:s + chunk, k], np.float64), minlength=m)
+        out_v[:, k] = acc / cnt
+    kept: List[np.ndarray] = []
+    for s in range(0, len(faces), chunk):
+        blk = faces[s:s + chunk]
+        if blk.dtype.names:
+            if np.any(blk["n"] != 3):
+                raise ValueError("only triangle meshes are supported")
+            blk = blk["i"]
+        g = inv[np.asarray(blk, np.int64)]
+        ok = (g[:, 0] != g[:, 1]) & (g[:, 1] != g[:, 2]) & (g[:, 0] != g[:, 2])
+        kept.append(g[ok])
+    out_f = np.concatenate(kept) if kept else np.zeros((0, 3), inv.dtype)
+    if len(out_f):
+        # the same triangle in either winding is one face; keep the first winding seen
+        _, first = np.unique(np.sort(out_f, axis=1), axis=0, return_index=True)
+        out_f = out_f[np.sort(first)]
+    return out_v, out_f.astype(np.int64)
+
+
+def load_mesh_bounded(path: Path, max_faces: int, cell: float, log: Optional[LogFn] = None
+                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, object]]:
+    """Load a mesh; one with more than `max_faces` faces is decimated by vertex clustering first, starting at
+    `cell` and doubling it until it fits.  SDFleap's large config marches at 2048^3 (tens of millions of faces)."""
+    _, nv, nf, plain = ply_header(path)
+    if not plain or nf <= max_faces:
+        v, f, rgb = load_mesh(path)
+        return v, f, rgb, {"decimated": False}
+    mv, mf = memmap_ply(path)
+    origin = np.asarray(mv[: min(len(mv), 1_000_000)], np.float64).min(0)
+    while True:
+        v, f = cluster_decimate(mv, mf, cell, origin)
+        if log:
+            log(f"[SDFLEAP] clustered {nv:,} vertices / {nf:,} faces at cell {cell:.4g}: "
+                f"{len(v):,} / {len(f):,}")
+        if len(f) <= max_faces:
+            break
+        cell *= 2.0
+    info = {"decimated": True, "source_vertices": nv, "source_faces": nf, "cell": cell}
+    return v, f, np.full((len(v), 3), 180, np.uint8), info
+
 
 def surface_agreement(points: np.ndarray, vertices: np.ndarray, faces: np.ndarray, tol: float,
                       n_samples: int = 400_000) -> Dict[str, float]:
@@ -229,15 +345,38 @@ def surface_agreement(points: np.ndarray, vertices: np.ndarray, faces: np.ndarra
             "p90": float(np.percentile(d, 90)), "tolerance": float(tol), "points": int(len(d))}
 
 
+def vertex_agreement(points: np.ndarray, vertices: np.ndarray, tol: float, max_vertices: int = 20_000_000
+                     ) -> Dict[str, float]:
+    """`surface_agreement` against the vertices themselves (every k-th, at most `max_vertices`), for meshes too
+    large to sample: SfM points' distance to the nearest vertex."""
+    from scipy.spatial import cKDTree
+
+    step = max(1, -(-len(vertices) // max_vertices))
+    d, _ = cKDTree(np.asarray(vertices[::step], np.float32)).query(np.asarray(points, np.float64), k=1, workers=-1)
+    return {"within_tolerance": round(float(np.mean(d <= tol)), 4), "median": float(np.median(d)),
+            "p90": float(np.percentile(d, 90)), "tolerance": float(tol), "points": int(len(d)),
+            "vertex_stride": int(step)}
+
+
 def import_sdfleap(store: MutableSceneStore, out_dir: Path, mesh_path: Path, resolution: int = 128,
-                   min_agreement: float = MIN_SURFACE_AGREEMENT, log: Optional[LogFn] = None) -> Dict[str, object]:
-    """Check SDFleap's mesh against the SfM points and label each vertex observed / generated / conflict."""
+                   min_agreement: float = MIN_SURFACE_AGREEMENT, max_faces: int = 4_000_000,
+                   log: Optional[LogFn] = None) -> Dict[str, object]:
+    """Check SDFleap's mesh against the SfM points and label each vertex observed / generated / conflict.
+    A mesh above `max_faces` is decimated (vertex clustering from a quarter of an observation voxel) first."""
     out_dir = Path(out_dir)
     pkg, vol, surf = write_completion_package(store, out_dir, resolution, 0, log)
-    v, f, rgb = load_mesh(Path(mesh_path))
+    v, f, rgb, dec = load_mesh_bounded(Path(mesh_path), max_faces, vol.voxel_size / 4.0, log)
     xyz, _ = store.sparse_arrays()
-    agree = surface_agreement(xyz, v, f, 2.0 * vol.voxel_size)
-    info: Dict[str, object] = {"mesh": str(mesh_path), "agreement": agree, "licence": SDFLEAP_LICENCE}
+    if dec["decimated"]:
+        # clustering moves the surface by up to a cell: measure against the full-resolution vertices instead
+        # (a marching-cubes mesh this large has vertex spacing far below the tolerance)
+        mv, _ = memmap_ply(Path(mesh_path))
+        agree = vertex_agreement(xyz, mv, 2.0 * vol.voxel_size)
+        agree["measured_on"] = "full-resolution vertices"
+    else:
+        agree = surface_agreement(xyz, v, f, 2.0 * vol.voxel_size)
+    info: Dict[str, object] = {"mesh": str(mesh_path), "agreement": agree, "decimation": dec,
+                               "licence": SDFLEAP_LICENCE}
     if agree["within_tolerance"] < min_agreement:
         info["status"] = "rejected"
         info["reason"] = (f"only {100 * agree['within_tolerance']:.0f}% of SfM points lie within "
@@ -268,18 +407,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pi.add_argument("output")
     pi.add_argument("mesh")
     pi.add_argument("--resolution", type=int, default=128)
+    pi.add_argument("--max-faces", type=int, default=4_000_000,
+                    help="decimate (vertex clustering) a larger mesh before checking and labelling it")
     a = p.parse_args(argv)
     store = load_output_store(Path(a.output))
     if a.cmd == "export":
         print(json.dumps(export_sdfleap_scan(store, Path(a.output), a.masks, a.config, log=print), indent=1))
         return 0
-    res = import_sdfleap(store, Path(a.output), Path(a.mesh), a.resolution, log=print)
+    res = import_sdfleap(store, Path(a.output), Path(a.mesh), a.resolution, max_faces=a.max_faces, log=print)
     print(json.dumps(res, indent=1, default=str))
     return 0 if res["status"] == "done" else 2
 
 
 __all__: Sequence[str] = ("SDFLEAP_LICENCE", "read_text_model", "pinhole_k", "common_camera",
-                          "write_single_camera_model", "export_sdfleap_scan", "surface_agreement", "import_sdfleap",
+                          "write_single_camera_model", "export_sdfleap_scan", "ply_header", "memmap_ply",
+                          "cluster_decimate", "load_mesh_bounded", "surface_agreement", "vertex_agreement", "import_sdfleap",
                           "main")
 
 if __name__ == "__main__":
