@@ -10,15 +10,18 @@ vid2sfm adds what Grog3D cannot know by itself:
 1. view choice: the reference view sees the most SfM points; the others are picked greedily to cover the most
    points not yet seen.  Images are undistorted with the calibrated lens model, since VGGT-Omega assumes a
    pinhole camera;
-2. registration: the reference camera's SfM pose fixes the rotation and origin; the scale comes from SfM
-   points along the reference view's rays and a trimmed Sim(3) ICP refines the result.  The run is rejected
-   unless most SfM points end up on the mesh;
+2. registration, the best the run allows: a grounded run (vid2sfm.grog3d_vggt --ground gave Grog3D the SfM
+   cameras) needs only its recorded scale; with VGGT-Omega's saved geometry, VGGT's 3D point at each SfM
+   point's pixel pairs with it exactly and RANSAC + Umeyama fits the similarity without the mesh; otherwise the
+   reference camera's SfM pose fixes the rotation and origin, the scale comes from SfM points along the
+   reference view's rays and a trimmed Sim(3) ICP refines it.  The run is rejected unless most SfM points end up
+   on the mesh;
 3. provenance: each vertex is labelled observed, generated, or "generated in space a camera saw as empty",
    using the observation volume from vid2sfm.completion.
 
-The weights are under the FAIR Noncommercial Research License, so the run needs --allow-noncommercial-weights.
-Grog3D needs Linux and an 80 GB GPU, so the command template may wrap a remote call: it must leave
-Grog3D's output files in {output}.
+Code (github.com/facebookresearch/grog3d) and weights are under the FAIR Noncommercial Research License, so the
+run needs --allow-noncommercial-weights.  Grog3D needs Linux and a GPU with at least 48 GB, so the command
+template may wrap a remote call: it must leave Grog3D's output files in {output}.
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import numpy as np
 from .completion import (MIN_SURFACE_AGREEMENT, label_and_write, load_mesh, sample_mesh_surface,
                          write_completion_package)
 from .geometry import params_to_full, qvec_to_rotmat
+from .grog3d_vggt import correspondences, robust_similarity, umeyama
 from .runtime import CancelToken, run_preemptible, split_command_template
 from .scene import MutableSceneStore
 
@@ -127,18 +131,29 @@ def write_views(store: MutableSceneStore, image_ids: Sequence[int], out_dir: Pat
 
 # --------------------------------------------------------------------------- registration
 
-def umeyama(src: np.ndarray, dst: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
-    """Least-squares similarity dst ~ s R src + t (Umeyama 1991)."""
-    mu_s, mu_d = src.mean(0), dst.mean(0)
-    a, b = src - mu_s, dst - mu_d
-    U, S, Vt = np.linalg.svd(b.T @ a / len(src))
-    D = np.eye(3)
-    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
-        D[2, 2] = -1
-    R = U @ D @ Vt
-    var = (a ** 2).sum() / len(src)
-    s = float(np.trace(np.diag(S) @ D) / var) if var > 0 else 1.0
-    return s, R, mu_d - s * R @ mu_s
+def sfm_views(store: MutableSceneStore, image_ids: Sequence[int]) -> Dict[str, np.ndarray]:
+    """What the VGGT driver needs about the chosen views, in view order: pinhole K of each undistorted view
+    (COLMAP convention), image size, world-to-camera poses, and every SfM point a view observed."""
+    first = store.cameras[store.images[image_ids[0]].camera_id]
+    K, R, t, ov, op = [], [], [], [], []
+    pids = list(store.points3D)
+    index = {p: k for k, p in enumerate(pids)}
+    for v, iid in enumerate(image_ids):
+        im = store.images[iid]
+        cam = store.cameras[im.camera_id]
+        full, _ = params_to_full(cam.model_id, cam.params, cam.width, cam.height)
+        K.append([[full[0], 0.0, full[2]], [0.0, full[1], full[3]], [0.0, 0.0, 1.0]])
+        R.append(qvec_to_rotmat(im.qvec))
+        t.append(np.asarray(im.tvec, np.float64))
+    view_of = {int(iid): v for v, iid in enumerate(image_ids)}
+    for p in pids:
+        for iid in set(np.asarray(store.points3D[p].image_ids).tolist()):
+            if int(iid) in view_of:
+                ov.append(view_of[int(iid)])
+                op.append(index[p])
+    return {"K": np.array(K), "size": np.array([first.width, first.height]), "R": np.array(R), "t": np.array(t),
+            "xyz": np.array([store.points3D[p].xyz for p in pids], np.float64).reshape(-1, 3),
+            "obs_view": np.array(ov, np.int64), "obs_point": np.array(op, np.int64)}
 
 
 def initial_scale(samples: np.ndarray, ref_points: np.ndarray, max_angle: float = 0.01) -> Tuple[float, int]:
@@ -166,22 +181,44 @@ def initial_scale(samples: np.ndarray, ref_points: np.ndarray, max_angle: float 
     return float(np.median(d_p[ok] / depth[ok])), int(ok.sum())
 
 
+def _rot_deg(R: np.ndarray) -> float:
+    return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1))))
+
+
+def mesh_fit(samples: np.ndarray, s: float, R: np.ndarray, t: np.ndarray, points_cam: np.ndarray,
+             ref_mask: np.ndarray, tol: float) -> Dict[str, object]:
+    """How well SfM points (reference camera frame) lie on mesh samples placed by s R x + t."""
+    from scipy.spatial import cKDTree
+
+    d, _ = cKDTree(s * samples @ R.T + t).query(points_cam, k=1)
+    return {"inlier_fraction": round(float(np.mean(d <= tol)), 4),
+            "inlier_fraction_reference_view": round(float(np.mean(d[ref_mask] <= tol)) if ref_mask.any() else 0.0, 4),
+            "median_residual": float(np.median(d)), "tolerance": float(tol), "points": int(len(points_cam))}
+
+
 def register_mesh(vertices: np.ndarray, faces: np.ndarray, points_cam: np.ndarray, ref_mask: np.ndarray,
                   tol: float, iters: int = 40, trim: float = 0.8, n_samples: int = 200_000,
-                  seed: int = 0) -> Tuple[np.ndarray, Dict[str, object]]:
+                  seed: int = 0, init: Optional[Tuple[float, np.ndarray, np.ndarray]] = None
+                  ) -> Tuple[np.ndarray, Dict[str, object]]:
     """Similarity (4x4) taking the mesh frame to the reference camera frame, and fit statistics.  `points_cam`
-    are SfM points in the reference camera frame; `ref_mask` marks the ones the reference view observed."""
+    are SfM points in the reference camera frame; `ref_mask` marks the ones the reference view observed.
+    ICP starts from `init` (s, R, t) when given, else from the reference pose and the ray-depth scale."""
     from scipy.spatial import cKDTree
 
     smp, _, _ = sample_mesh_surface(vertices, faces, n_samples, seed)
     if not len(smp):
         smp = np.asarray(vertices, np.float64)
-    s0, rays = initial_scale(smp, points_cam[ref_mask])
-    info: Dict[str, object] = {"initial_scale": s0, "scale_rays": rays}
-    if not np.isfinite(s0) or s0 <= 0:
-        info.update({"accepted": False, "reason": "no SfM point of the reference view lies on a mesh ray"})
-        return np.eye(4), info
-    s, R, t = s0, np.eye(3), np.zeros(3)
+    if init is None:
+        s0, rays = initial_scale(smp, points_cam[ref_mask])
+        info: Dict[str, object] = {"initial_scale": s0, "scale_rays": rays}
+        if not np.isfinite(s0) or s0 <= 0:
+            info.update({"accepted": False, "reason": "no SfM point of the reference view lies on a mesh ray"})
+            return np.eye(4), info
+        s, R, t = s0, np.eye(3), np.zeros(3)
+    else:
+        s, R, t = init
+        info = {"initial_scale": float(s)}
+    R_init = np.array(R, np.float64)
     prev = np.inf
     for _ in range(iters):
         cur = s * smp @ R.T + t
@@ -194,14 +231,40 @@ def register_mesh(vertices: np.ndarray, faces: np.ndarray, points_cam: np.ndarra
         if abs(prev - err) <= 1e-6 * max(err, 1e-12):
             break
         prev = err
-    d, _ = cKDTree(s * smp @ R.T + t).query(points_cam, k=1)
-    inlier = float(np.mean(d <= tol))
     T = np.eye(4)
     T[:3, :3], T[:3, 3] = s * R, t
-    info.update({"scale": float(s), "rotation_deg": float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))),
-                 "inlier_fraction": round(inlier, 4),
-                 "inlier_fraction_reference_view": round(float(np.mean(d[ref_mask] <= tol)) if ref_mask.any() else 0.0, 4),
-                 "median_residual": float(np.median(d)), "tolerance": float(tol), "points": int(len(points_cam))})
+    info.update({"scale": float(s), "rotation_deg": _rot_deg(R @ R_init.T),
+                 **mesh_fit(smp, s, R, t, points_cam, ref_mask, tol)})
+    return T, info
+
+
+def register_by_vggt(geom: Dict[str, np.ndarray], sfm: Dict[str, np.ndarray], vertices: np.ndarray,
+                     faces: np.ndarray, points_cam: np.ndarray, ref_mask: np.ndarray, tol: float,
+                     n_samples: int = 200_000, seed: int = 0) -> Tuple[np.ndarray, Dict[str, object]]:
+    """Similarity from Grog3D's frame (VGGT-Omega's camera 0) to the SfM reference camera, fitted on exact
+    pairs: VGGT's point at the pixel where each SfM point appears in each view.  The mesh only enters the fit
+    statistics, so generated geometry cannot pull the registration.  ICP from this start is reported as a
+    diagnostic of how far the mesh itself departs from the SfM points (`icp_refinement_deg`)."""
+    src, dst, vid = correspondences(geom, sfm)
+    if len(src) < 10:
+        return np.eye(4), {"method": "vggt correspondences", "accepted": False, "pairs": int(len(src)),
+                           "reason": f"only {len(src)} confident VGGT/SfM correspondences"}
+    s, R, t, res = robust_similarity(src, dst)
+    smp, _, _ = sample_mesh_surface(vertices, faces, n_samples, seed)
+    if not len(smp):
+        smp = np.asarray(vertices, np.float64)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = s * R, t
+    _T_icp, icp = register_mesh(vertices, faces, points_cam, ref_mask, tol, n_samples=n_samples, seed=seed,
+                                init=(s, R, t))
+    info: Dict[str, object] = {
+        "method": "vggt correspondences", "pairs": int(len(src)), "scale": float(s),
+        "pair_residual_median": float(np.median(res)), "pair_residual_p80": float(np.quantile(res, 0.8)),
+        "pair_inliers": round(float(np.mean(res <= tol)), 4),
+        "pair_inliers_per_view": [round(float(np.mean(res[vid == i] <= tol)), 4) if np.any(vid == i) else None
+                                  for i in range(len(sfm["R"]))],
+        "icp_refinement_deg": icp.get("rotation_deg"), "icp_refinement_inliers": icp.get("inlier_fraction"),
+        **mesh_fit(smp, s, R, t, points_cam, ref_mask, tol)}
     return T, info
 
 
@@ -268,6 +331,9 @@ def prepare_grog3d(store: MutableSceneStore, out_dir: Path, n_views: int = 4, re
            "names": [store.images[i].name for i in ids], "files": [p.name for p in views],
            "order": "reference first; pass the files to grog3d in this order"}
     (work / "views.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    # for the VGGT driver on the GPU VM: the views' SfM cameras and observations, and the driver itself
+    np.savez_compressed(work / "sfm_views.npz", **sfm_views(store, ids))
+    shutil.copyfile(Path(__file__).with_name("grog3d_vggt.py"), work / "grog3d_vggt.py")
     if log:
         log(f"[GROG3D] {len(ids)} views, reference {doc['reference']}: " + ", ".join(doc["names"]))
     return views
@@ -297,7 +363,25 @@ def import_grog3d(store: MutableSceneStore, out_dir: Path, mesh_path: Path, reso
     pids = list(store.points3D)
     P = np.array([store.points3D[p].xyz for p in pids], np.float64).reshape(-1, 3)
     ref_mask = np.array([ids[0] in set(np.asarray(store.points3D[p].image_ids).tolist()) for p in pids], bool)
-    T, fit = register_mesh(v, f, P @ Rw.T + tw, ref_mask, tol=2.0 * vol.voxel_size)
+    tol = 2.0 * vol.voxel_size
+    grounding = mesh_path.parent / "grounding.json"
+    geometry = mesh_path.parent / "vggt_geometry.npz"
+    if grounding.is_file():
+        # grounded run: Grog3D's frame is s * (SfM reference camera frame) by construction
+        s = float(json.loads(grounding.read_text(encoding="utf-8"))["scale"])
+        T = np.diag([1.0 / s, 1.0 / s, 1.0 / s, 1.0])
+        smp, _, _ = sample_mesh_surface(v, f, 200_000, 0)
+        _T, icp = register_mesh(v, f, P @ Rw.T + tw, ref_mask, tol, init=(1.0 / s, np.eye(3), np.zeros(3)))
+        fit = {"method": "grounded (SfM cameras inside Grog3D)", "scale": 1.0 / s,
+               "icp_refinement_deg": icp.get("rotation_deg"), "icp_refinement_inliers": icp.get("inlier_fraction"),
+               **mesh_fit(smp, 1.0 / s, np.eye(3), np.zeros(3), P @ Rw.T + tw, ref_mask, tol)}
+    elif geometry.is_file():
+        with np.load(geometry) as z:
+            geom = {k: z[k] for k in z.files}
+        T, fit = register_by_vggt(geom, sfm_views(store, ids), v, f, P @ Rw.T + tw, ref_mask, tol)
+    else:
+        T, fit = register_mesh(v, f, P @ Rw.T + tw, ref_mask, tol=tol)
+        fit["method"] = "ICP from the reference pose"
     c2w = np.eye(4)
     c2w[:3, :3], c2w[:3, 3] = Rw.T, -Rw.T @ tw
     to_world = c2w @ T
@@ -315,7 +399,9 @@ def import_grog3d(store: MutableSceneStore, out_dir: Path, mesh_path: Path, reso
     if not accepted:
         say(f"[GROG3D] registration rejected: {fit['reason']}; nothing labelled")
         return {"status": "rejected", **info}
-    say(f"[GROG3D] registered: scale {fit['scale']:.4g}, ICP rotation {fit['rotation_deg']:.2f} deg, "
+    turn = fit.get("rotation_deg", fit.get("icp_refinement_deg"))
+    say(f"[GROG3D] registered ({fit.get('method')}): scale {fit['scale']:.4g}, "
+        f"{'ICP rotation' if 'rotation_deg' in fit else 'ICP would still turn it'} {float(turn or 0):.2f} deg, "
         f"{100 * fit['inlier_fraction']:.1f}% of SfM points on the mesh")
     vw = v @ to_world[:3, :3].T + to_world[:3, 3]
     stats = label_and_write(vw, f, rgb, surf, vol, work / "completed_provenance.ply", None, log)
@@ -377,7 +463,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
             for v in views:
                 z.write(v, v.name)
-            z.write(views[0].parent.parent / "views.json", "views.json")
+            for extra in ("views.json", "sfm_views.npz", "grog3d_vggt.py"):
+                z.write(views[0].parent.parent / extra, extra)
         print(f"[GROG3D] {zpath}  (weights: {GROG3D_WEIGHT_LICENCE})")
         return 0
     res = import_grog3d(store, Path(a.output), Path(a.mesh), a.resolution, 0, a.min_inliers, log=print)
@@ -386,7 +473,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 __all__: Sequence[str] = ("GROG3D_DEFAULT_CMD", "GROG3D_WEIGHT_LICENCE", "licence_check", "select_views",
-                          "write_views", "umeyama", "initial_scale", "register_mesh", "build_command", "run_grog3d",
+                          "write_views", "sfm_views", "umeyama", "initial_scale", "mesh_fit", "register_mesh",
+                          "register_by_vggt", "build_command", "run_grog3d",
                           "prepare_grog3d", "import_grog3d", "load_output_store", "main")
 
 if __name__ == "__main__":

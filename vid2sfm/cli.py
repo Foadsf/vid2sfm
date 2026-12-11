@@ -116,7 +116,7 @@ def build_cli() -> argparse.ArgumentParser:
     g.add_argument("--completion-frames", type=int, default=32, help="Posed keyframes in the package (0 = all).")
     g.add_argument("--grog3d", action="store_true",
                    help="Complete the scene with Grog3D (facebook/grog3d; FAIR Noncommercial weights, needs "
-                        "--allow-noncommercial-weights; Linux + 80 GB GPU). vid2sfm picks the views, undistorts "
+                        "--allow-noncommercial-weights; Linux + 48 GB GPU). vid2sfm picks the views, undistorts "
                         "them, registers the mesh to the SfM frame and labels its provenance.")
     g.add_argument("--grog3d-cmd", default="grog3d {images} --out {output}",
                    help="Grog3D command template; {images} expands to the chosen views (reference first), "
