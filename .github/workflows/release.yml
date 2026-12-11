@@ -100,14 +100,21 @@ jobs:
           "$EXE_PATH" --version
           "$EXE_PATH" --list-algos
           "$EXE_PATH" --list-devices
-          "$EXE_PATH" --selftest --gui --json "$GITHUB_WORKSPACE/release/selftest-${{ matrix.target }}.json"
+          "$EXE_PATH" --selftest --gui --json "$RUNNER_TEMP/selftest-${{ matrix.target }}.json"
+          cat "$RUNNER_TEMP/selftest-${{ matrix.target }}.json"
           jq -e '.ok == true and .frozen == true and .spirv_kernel == true and .pycolmap != null and .ocp == true and .pyside6 == true' \
-            "$GITHUB_WORKSPACE/release/selftest-${{ matrix.target }}.json"
+            "$RUNNER_TEMP/selftest-${{ matrix.target }}.json"
 
       - uses: actions/upload-artifact@v7
         with:
           name: vid2sfm-${{ matrix.target }}
           path: release/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: selftest-${{ matrix.target }}
+          path: ${{ runner.temp }}/selftest-${{ matrix.target }}.json
           if-no-files-found: error
 
   publish:
@@ -117,6 +124,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: vid2sfm-*
           path: dist
           merge-multiple: true
       - name: Generate SHA256SUMS
