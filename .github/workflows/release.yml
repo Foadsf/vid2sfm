@@ -53,6 +53,7 @@ jobs:
             cmake
             ninja
             pillow
+            pyside6
             pycolmap=4.*=cpu*
 
       - name: Build portable executable (uv)
@@ -80,7 +81,7 @@ jobs:
             "numpy>=1.24" "scipy>=1.10" "opencv-python-headless>=4.8" \
             "trimesh>=4.0" "plyfile>=1.0" "laspy[lazrs]>=2.5" "meshio>=5.3" \
             "networkx>=3.0" "pycollada>=0.8" "lxml>=4.9" \
-            "PySide6>=6.6" "PyOpenGL>=3.1.7" "cadquery-ocp>=7.7" \
+            "PyOpenGL>=3.1.7" "cadquery-ocp>=7.7" \
             "pyopencl>=2023.1" "pyinstaller==6.22.3"
           micromamba run -n build python -m pip install "onnxruntime>=1.17" || echo "onnxruntime wheel unavailable on ${{ matrix.target }}; continuing"
           micromamba run -n build python -m pip install "pye57>=0.4" || echo "pye57 build unavailable on ${{ matrix.target }}; continuing"
