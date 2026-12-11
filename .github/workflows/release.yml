@@ -53,7 +53,7 @@ jobs:
             cmake
             ninja
             pillow
-            pyside6
+            ${{ runner.os == 'macOS' && 'pyside6' || '' }}
             pycolmap=4.*=cpu*
 
       - name: Build portable executable (uv)
@@ -77,6 +77,9 @@ jobs:
         shell: bash
         run: |
           micromamba run -n build python -m pip install --no-deps .
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            micromamba run -n build python -m pip install "PySide6>=6.6"
+          fi
           micromamba run -n build python -m pip install \
             "numpy>=1.24" "scipy>=1.10" "opencv-python-headless>=4.8" \
             "trimesh>=4.0" "plyfile>=1.0" "laspy[lazrs]>=2.5" "meshio>=5.3" \
