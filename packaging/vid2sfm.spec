@@ -3,6 +3,7 @@
 # -*- mode: python -*-
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -124,8 +125,10 @@ if sys.platform.startswith("linux"):
         "libfontconfig.so", "libfreetype.so", "libexpat.so", "libdbus-1.so", "libasound.so", "libwayland-",
         "libglib-2.0.so", "libgobject-2.0.so", "libgio-2.0.so", "libgmodule-2.0.so", "libgthread-2.0.so",
         "libpcre.so", "libpcre2-8.so", "libuuid.so", "libsystemd.so", "libudev.so",
-        "libstdc++.so", "libgcc_s.so", "libz.so", "libzstd.so",
+        "libz.so", "libzstd.so",
     )
+    if not os.environ.get("VID2SFM_BUNDLE_LIBSTDCXX"):
+        LINUX_SYSTEM = LINUX_SYSTEM + ("libstdc++.so", "libgcc_s.so")
     a.binaries = [b for b in a.binaries if not Path(b[0]).name.startswith(LINUX_SYSTEM)]
 elif sys.platform == "win32":
     # Never bundle GPU vendor or OS graphics/compute drivers on Windows.
