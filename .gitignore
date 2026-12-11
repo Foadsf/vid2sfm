@@ -12,6 +12,11 @@ venv/
 
 # Reconstruction outputs and scratch renders
 _work/
+release/
+packaging/build/
+packaging/dist/
+packaging/unzipped/
+build.out
 *.mp4
 *.mov
 *.png

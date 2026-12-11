@@ -139,6 +139,8 @@ def build_cli() -> argparse.ArgumentParser:
     g.add_argument("--force", action="store_true", help="Ignore cached stages.")
     g.add_argument("--list-algos", action="store_true", help="List SfM engines, licences and availability, then exit.")
     g.add_argument("--list-devices", action="store_true", help="List OpenCL devices and ONNX Runtime providers, then exit.")
+    g.add_argument("--selftest", nargs=argparse.REMAINDER, metavar="ARGS",
+                   help="Run self-contained runtime checks (e.g. --selftest --gui --json out.json) and exit.")
     g.add_argument("--json-progress", action="store_true", help="Emit progress events as JSON lines on stderr.")
     g.add_argument("-q", "--quiet", action="store_true", help="Only errors and the manifest path.")
     return p
@@ -223,6 +225,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if a.list_devices:
         _print_devices(a.compute_backend, a.opencl_device)
         return 0
+    if a.selftest is not None:
+        from .selftest import main as selftest_main
+
+        return selftest_main(a.selftest)
     if a.generate_turntable_mat:
         from .turntable import generate_printable_aruco_turntable_svg
 

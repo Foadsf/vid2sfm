@@ -30,6 +30,7 @@ dependencies = [
   "laspy[lazrs]>=2.5",
   "pye57>=0.4",
   "meshio>=5.3",
+  "networkx>=3.0",
   "pycollada>=0.8",
   "lxml>=4.9",
 ]

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-15]
+        python: ["3.12"]
+        include:
+          - {os: ubuntu-24.04, python: "3.13"}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      VID2SFM_SKIP_GUI: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+      - name: Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 \
+            libfontconfig1 libdbus-1-3 libglib2.0-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 \
+            libxcb-xkb1 libxcb-util1
+      - name: Install dependencies
+        run: |
+          uv venv --python ${{ matrix.python }} .venv
+          uv pip install --python .venv -e ".[all]" ruff
+      - name: Lint
+        run: uv run --python .venv ruff check --select F,W vid2sfm tests tools packaging
+      - name: Tests (non-slow)
+        run: uv run --python .venv pytest -m "not slow" -q -rs
+      - name: Self-test (core + offscreen GUI)
+        run: uv run --python .venv python -m vid2sfm --selftest --gui

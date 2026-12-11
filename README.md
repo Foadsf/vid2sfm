@@ -6,6 +6,15 @@ Apache-2.0. Cross-platform (Windows, Linux, macOS), vendor-neutral acceleration 
 
 ## Install
 
+### Portable binaries (Releases)
+
+Self-contained, hardware/vendor-agnostic executables for **Linux (x86_64, arm64)**, **Windows (x86_64)**, and **macOS (arm64, x86_64)** are published on the [Releases](https://github.com/Foadsf/vid2sfm/releases) page with `SHA256SUMS.txt` and per-target `selftest-*.json` reports. Each binary bundles Python, pycolmap 4, OpenCascade (AP242 STEP), PySide6/OpenGL Studio, the format libraries, and the SPIR-V sharpness kernel while binding dynamically to the host's OpenGL/OpenCL drivers.
+
+- Double-click (or run with no arguments, or `vid2sfm studio`) to open **Vid2SfM Studio**.
+- Pass CLI flags or video paths to run headless (`vid2sfm clip.mp4`, `vid2sfm --help`, `vid2sfm --selftest --gui`).
+
+### From source
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\python -m pip install -e ".[all]"
