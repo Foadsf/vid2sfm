@@ -37,6 +37,22 @@ def sh(cmd, cwd=None, env=None) -> None:
     subprocess.run(list(map(str, cmd)), check=True, cwd=cwd, env=env)
 
 
+def write_output_zip(work: Path) -> Path:
+    """Zip report, detached-run log (when present), and nested outputs with portable entry names."""
+    work = Path(work)
+    zip_path = work / "sdfleap_out.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in [work / "report.json", work / "job.log"]:
+            if p.is_file():
+                z.write(p, p.name)
+        out = work / "out"
+        if out.is_dir():
+            for p in sorted(out.rglob("*")):
+                if p.is_file() and (p.suffix == ".ply" or p.suffix == ".png" or p.suffix == ".json"):
+                    z.write(p, "out/" + p.relative_to(out).as_posix())
+    return zip_path
+
+
 def gpu() -> dict:
     q = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version",
                         "--format=csv,noheader,nounits"], capture_output=True, text=True)
@@ -114,7 +130,7 @@ def main() -> int:
             "--scan", scan, "--config", f"configs/{a.config}", "--out", out], cwd=repo,
            env={**env, "PYTHONUNBUFFERED": "1"})
         report["reconstruct_s"] = round(time.time() - t, 1)
-        report["outputs"] = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+        report["outputs"] = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
         say(f"reconstruct finished in {report['reconstruct_s']} s: {report['outputs']}")
         status = "DONE"
     except BaseException as exc:  # noqa: BLE001 - record any failure, including SystemExit
@@ -125,13 +141,7 @@ def main() -> int:
     report["gpu_memory_peak_mb"] = peak.peak
     report["total_s"] = round(time.time() - t0, 1)
     (work / "report.json").write_text(json.dumps(report, indent=2))
-    with zipfile.ZipFile(work / "sdfleap_out.zip", "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(work / "report.json", "report.json")
-        out = work / "out"
-        if out.is_dir():
-            for p in sorted(out.rglob("*")):
-                if p.is_file() and (p.suffix == ".ply" or p.suffix == ".png" or p.suffix == ".json"):
-                    z.write(p, "out/" + str(p.relative_to(out)))
+    write_output_zip(work)
     (work / status).write_text(json.dumps(report))
     return 0 if status == "DONE" else 1
 

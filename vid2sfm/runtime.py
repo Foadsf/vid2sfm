@@ -153,11 +153,14 @@ class DAGCheckpoint:
         marker = self.marker(name, payload)
         if marker.is_file():
             try:
-                return json.loads(marker.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                # A truncated / corrupt marker (killed run, disk error) must not brick the pipeline:
-                # drop it and recompute the stage.
-                marker.unlink(missing_ok=True)
+                cached = json.loads(marker.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                cached = None
+            if isinstance(cached, dict):
+                return cached
+            # A truncated / corrupt marker (killed run, disk error), invalid UTF-8, or JSON that is
+            # not the stage-result object must not brick the pipeline: drop it and recompute.
+            marker.unlink(missing_ok=True)
         result = fn()
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")

@@ -177,11 +177,14 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
     s1_key = {"v": __version__, "sha": shas, "fps": cfg.fps_cap, "win": cfg.keyframe_window, "gate": cfg.gric_gate,
               "flow": cfg.min_flow_px, "gap": cfg.max_gap}
     s1_cached = dag.is_cached("01_keyframes", s1_key) and kf_dir.is_dir()
+    s1_recomputed = False
     if not kf_dir.is_dir():
         for stale in dag_dir.glob("01_keyframes_*.done.json"):
             stale.unlink()
 
     def _stage1() -> Dict[str, object]:
+        nonlocal s1_recomputed
+        s1_recomputed = True
         scorer = HeterogeneousSharpnessScorer(plan=compute_plan)
         log(f"[ACCEL] Keyframe sharpness backend: {scorer.device_name}")
         rings, metas = [], []
@@ -206,7 +209,9 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         dag.marker("01_keyframes", s1_key).unlink(missing_ok=True)
         kf = dag.run_stage("01_keyframes", s1_key, _stage1)
     diags = [diag_from_dict(d) for d in kf["diagnostics"]]  # type: ignore[union-attr]
-    if s1_cached:
+    if s1_cached and not s1_recomputed:
+        # select_keyframes already emitted these live if the stage recomputed (including after a
+        # corrupt marker or a missing cached keyframe); replay only for a genuine cache hit.
         for d in diags:
             cb.on_diagnostic(d)
     names: List[str] = list(kf["keyframes"])  # type: ignore[arg-type]
@@ -244,7 +249,7 @@ def run_pipeline(cfg: PipelineConfig, cb: Optional[PipelineCallbacks] = None,
         log(f"[TURNTABLE] masks: foreground {100 * float(mres['fg_ratio']):.1f}% of frame, glare "
             f"{100 * float(mres['specular_ratio']):.2f}% of silhouette; ArUco frames tracked: "
             f"{len(aruco.get('images', {})) if aruco else 0}")
-    stage(StageProgressEvent(0, STAGE_TITLES[0], "cached" if s1_cached else "done", 22,
+    stage(StageProgressEvent(0, STAGE_TITLES[0], "cached" if s1_cached and not s1_recomputed else "done", 22,
                              f"{len(frames)} keyframes from {sum(kf['decoded_frames'])} decoded frames "  # type: ignore
                              f"({kf['device']})."))
 

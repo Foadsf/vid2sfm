@@ -1,31 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for the 2026-12-10 bug hunt (B1-B18) on branch muse/bug-hunt-2026-12-10.
+"""Regression tests for bugs found by code inspection (B1-B18).
 
-Each test reproduces one bug from BUGS.md (see ~/workspace/vid2sfm-bug-hunt/BUGS.md)
-with a tiny input — no video, COLMAP binary, GPU or network needed — and asserts the
-fixed behaviour. Pre-fix, every test here fails (hangs, crashes, or silently wrong output).
+Each test uses a tiny input — no video, COLMAP binary, GPU or network needed — and asserts the
+fixed behaviour.  Most fail on the pre-fix code (hangs, crashes, or silently wrong output); the
+B11 provenance test also guards a regression introduced by the first version of that fix.
 """
+import importlib.util
 import json
+import math
 import os
 import signal
 import struct
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+import vid2sfm.export as export_module
+import vid2sfm.pipeline as pipeline_module
+import vid2sfm.turntable as turntable_module
 from vid2sfm.cli import build_cli, config_from_args
 from vid2sfm.colmap_io import (BinCamera, BinImage, BinPoint3D, read_colmap_binary_model,
                                write_colmap_binary_model)
-from vid2sfm.completion import GENERATED, ObservationVolume, label_provenance
-from vid2sfm.export import _export_step_native, export_mesh_suite, gaussian_ply_to_splat
+from vid2sfm.completion import CONFLICT, FREE, GENERATED, UNKNOWN, ObservationVolume, label_provenance
+from vid2sfm.export import _export_step_native, export_mesh_suite, export_step, gaussian_ply_to_splat
 from vid2sfm.geometry import qvec_to_rotmat
 from vid2sfm.grog3d import build_command, initial_scale
+from vid2sfm.keyframes import KeyframeDiagnostic, VideoMetadata, diag_to_dict
 from vid2sfm.mesh import reconstruct_nonconvex_alpha_mesh
+from vid2sfm.pipeline import PipelineCallbacks, PipelineConfig, run_pipeline
 from vid2sfm.runtime import DAGCheckpoint, _kill_tree, split_command_template
 from vid2sfm.sdfleap import _alpha_for, surface_agreement
 from vid2sfm.sfm import _run_openmvg, build_verified_database, sequential_pairs
@@ -115,20 +123,75 @@ def test_b7_sharpness_scores_3x3_frames():
     assert sc.score_batch([tiny])[0] > 0
 
 
-def test_b8_dag_checkpoint_recovers_from_corrupt_marker(tmp_path):
+@pytest.mark.parametrize("corrupt", [b"{not json", b"\xff", b"[]", b'"not an object"'])
+def test_b8_dag_checkpoint_recovers_from_corrupt_marker(tmp_path, corrupt):
     dag = DAGCheckpoint(tmp_path)
     marker = dag.marker("01_keyframes", {"v": "x"})
-    marker.write_text("{not json", encoding="utf-8")
+    marker.write_bytes(corrupt)
     assert dag.run_stage("01_keyframes", {"v": "x"}, lambda: {"a": 1}) == {"a": 1}
     assert json.loads(marker.read_text()) == {"a": 1}
 
 
-def test_b9_step_native_refuses_degenerate_mesh_and_suite_skips_it(tmp_path):
+@pytest.mark.parametrize("case", ["corrupt-marker", "missing-keyframe"])
+def test_b8_stage1_recompute_emits_each_diagnostic_once(tmp_path, monkeypatch, case):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"not a real video; stage 01 is faked below")
+    out = tmp_path / "out"
+    kf_dir = out / "_work" / "keyframes"
+    kf_dir.mkdir(parents=True)
+    cfg = PipelineConfig(video_paths=(str(video),), output_dir=str(out))
+    key = {"v": pipeline_module.__version__, "sha": ["sha"], "fps": cfg.fps_cap,
+           "win": cfg.keyframe_window, "gate": cfg.gric_gate, "flow": cfg.min_flow_px,
+           "gap": cfg.max_gap}
+    marker = DAGCheckpoint(out / "_work" / "_dag").marker("01_keyframes", key)
+    diag = KeyframeDiagnostic(0, "k000001.png", "clip.mp4", 1.0, 1.0, True, False)
+    if case == "corrupt-marker":
+        marker.write_text("{not json", encoding="utf-8")
+    else:
+        marker.write_text(json.dumps({
+            "keyframes": [diag.filename], "ring_counts": [1],
+            "diagnostics": [diag_to_dict(diag)], "device": "fake", "videos": [],
+            "decoded_frames": [1], "sharpness_dispatch": {},
+        }), encoding="utf-8")
+
+    monkeypatch.setattr(pipeline_module, "file_sha256", lambda _path: "sha")
+    monkeypatch.setattr(pipeline_module, "resolve_backend",
+                        lambda *_args: SimpleNamespace(summary=lambda: "fake", notes=[]))
+    monkeypatch.setattr(pipeline_module, "HeterogeneousSharpnessScorer",
+                        lambda plan=None: SimpleNamespace(device_name="fake", report=lambda: {}))
+    monkeypatch.setattr(pipeline_module, "probe_video",
+                        lambda path: VideoMetadata(str(path), path.name, "X", "yuv", 2, 2, 30.0, 1.0, False))
+    monkeypatch.setattr(pipeline_module, "extract_frames", lambda *_args, **_kwargs: [])
+
+    def fake_select_keyframes(_rings, keyframe_dir, *_args, **kwargs):
+        (Path(keyframe_dir) / diag.filename).write_bytes(b"keyframe")
+        kwargs["on_diag"](diag)
+        return [diag]
+
+    monkeypatch.setattr(pipeline_module, "select_keyframes", fake_select_keyframes)
+    seen = []
+    with pytest.raises(RuntimeError, match="Only 1 keyframes survived"):
+        run_pipeline(cfg, PipelineCallbacks(on_diagnostic=seen.append))
+    assert seen == [diag]
+
+
+def test_b9_step_refuses_degenerate_mesh_for_both_writers(tmp_path, monkeypatch):
     v = np.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])  # collinear: zero area
     f = np.array([[0, 1, 2]])
     with pytest.raises(ValueError, match="no non-degenerate faces"):
         _export_step_native(v, f, tmp_path / "model.step", "mm")
     assert not (tmp_path / "model.step").exists()
+
+    # Exercise the OCP selection path even where OCP is not installed: the shared guard must
+    # refuse before a successful fake OCP writer can write the degenerate mesh.
+    def fake_ocp(_vertices, _faces, path, _unit="mm"):
+        Path(path).write_text("fake OCP output", encoding="ascii")
+        return True
+
+    monkeypatch.setattr(export_module, "_export_step_ocp", fake_ocp)
+    with pytest.raises(ValueError, match="no non-degenerate faces"):
+        export_step(v, f, tmp_path / "ocp.step", unit="mm")
+    assert not (tmp_path / "ocp.step").exists()
     written, skipped = export_mesh_suite(v, f, None, tmp_path, ["step"], unit="mm")
     assert "step" in skipped and not written
 
@@ -152,16 +215,19 @@ def test_b10_gaussian_ply_zero_quaternion_becomes_identity(tmp_path):
     assert (128, 255, 128, 128) in rots  # the valid row, unchanged
 
 
-def test_b11_label_provenance_empty_observed_is_all_generated():
-    vol = ObservationVolume(np.zeros((2, 2, 2), np.uint8), np.zeros(3), 1.0)
-    lab = label_provenance(np.array([[0., 0., 0.], [1., 1., 1.]]), np.zeros((0, 3)), vol)
-    assert (lab == GENERATED).all()
+def test_b11_label_provenance_empty_observed_still_labels_conflicts():
+    labels = np.full((2, 2, 2), UNKNOWN, np.uint8)
+    labels[0, 0, 0] = FREE
+    vol = ObservationVolume(labels, np.zeros(3), 1.0)
+    lab = label_provenance(np.array([[0.5, 0.5, 0.5], [1.5, 1.5, 1.5]]), np.zeros((0, 3)), vol)
+    assert lab.tolist() == [CONFLICT, GENERATED]
 
 
 def test_b11_surface_agreement_empty_mesh_returns_zero_not_crash():
     ag = surface_agreement(np.array([[0., 0., 0.]]), np.zeros((0, 3)),
                            np.zeros((0, 3), dtype=np.int64), 0.1)
     assert ag["within_tolerance"] == 0.0 and ag["points"] == 1
+    assert math.isnan(ag["median"]) and math.isnan(ag["p90"])
 
 
 def test_b12_initial_scale_single_sample():
@@ -183,17 +249,54 @@ def test_b13_alpha_for_missing_image_returns_none(tmp_path):
     assert _alpha_for(store, "missing.png", rgba, np.eye(3), 4, 4) is None
 
 
-def test_b13_turntable_masks_unreadable_frame_raises(tmp_path):
+def test_b13_turntable_masks_unreadable_frame_raises(tmp_path, monkeypatch):
+    # Bypass temporal_background_model (which already raised on unreadable frames) so this
+    # exercises generate_turntable_masks' own second read and guard.
+    monkeypatch.setattr(turntable_module, "temporal_background_model",
+                        lambda *_args, **_kwargs: (np.zeros((2, 2, 3), np.float32),
+                                                   np.full((2, 2), 255, np.uint8)))
     with pytest.raises(RuntimeError, match="Unreadable frame"):
         generate_turntable_masks([tmp_path / "nope.png"], tmp_path / "work")
 
 
-def test_b14_remote_tools_zip_nested_outputs_and_quote_paths():
-    root = Path(__file__).resolve().parents[1] / "tools"
-    sdf = (root / "sdfleap_remote.py").read_text()
-    assert "out.rglob(\"*\")" in sdf and "out.iterdir()" not in sdf
-    grog = (root / "grog3d_remote.py").read_text()
-    assert "shlex.quote(str(env_dir))" in grog and '"job.log"' not in grog
+def _load_tool(name):
+    path = Path(__file__).resolve().parents[1] / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_b14_remote_tools_zip_nested_outputs_and_log(tmp_path):
+    for tool_name, zip_name in (("grog3d_remote", "grog3d_out.zip"),
+                                ("sdfleap_remote", "sdfleap_out.zip")):
+        tool = _load_tool(tool_name)
+        work = tmp_path / tool_name
+        nested = work / "out" / "nested"
+        nested.mkdir(parents=True)
+        (work / "report.json").write_text("{}", encoding="utf-8")
+        (work / "job.log").write_text("detached log", encoding="utf-8")
+        (nested / "mesh.ply").write_text("ply", encoding="utf-8")
+        zip_path = tool.write_output_zip(work)
+        assert zip_path == work / zip_name
+        with zipfile.ZipFile(zip_path) as z:
+            assert set(z.namelist()) == {"report.json", "job.log", "out/nested/mesh.ply"}
+
+
+def test_b14_grog3d_extension_archs_handles_spaces_in_paths(tmp_path):
+    grog = _load_tool("grog3d_remote")
+    env_dir = tmp_path / "env dir"
+    extension = env_dir / "lib" / "python" / "site-packages" / "cumesh test.so"
+    extension.parent.mkdir(parents=True)
+    extension.write_bytes(b"not a real shared object")
+    calls = []
+
+    def fake_runner(argv, **_kwargs):
+        calls.append(argv)
+        return SimpleNamespace(stdout="ELF file 1: sm_90\nELF file 2: sm_80\n")
+
+    assert grog.extension_archs(env_dir, runner=fake_runner) == "cumesh test.so: sm_80 sm_90"
+    assert calls == [["cuobjdump", "--list-elf", str(extension)]]
 
 
 def test_b15_point_to_quads_skips_degenerate_quad():
@@ -220,16 +323,24 @@ def test_b15_evaluate_missing_markers_raises_descriptive_error(tmp_path):
         evaluate(out, gtp)
 
 
-def test_b16_mesh_suite_skips_step_for_nonmetric_model(tmp_path):
+def test_b16_mesh_suite_writes_dimensionless_step_for_nonmetric_model(tmp_path):
     v = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])
     f = np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
     written, skipped = export_mesh_suite(v, f, None, tmp_path, ["step"], unit="Sim(3)")
-    assert "step" in skipped and "non-metric" in skipped["step"] and not written
-    assert not (tmp_path / "model.step").exists()
+    assert written == [str(tmp_path / "model.step")]
+    assert set(skipped) == {"step-note"} and "dimensionless" in skipped["step-note"]
+    step = (tmp_path / "model.step").read_text(encoding="ascii")
+    assert "CONTEXT_DEPENDENT_UNIT('dimensionless')" in step
+    assert ".METRE." not in step
+    assert step.count("FACE_SURFACE(") == len(f)
+
     written, _sk = export_mesh_suite(v, f, None, tmp_path, ["step"], unit="mm")
     assert written and (tmp_path / "model.step").exists()
+    assert ".MILLI.,.METRE." in (tmp_path / "model.step").read_text(encoding="ascii")
 
 
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="POSIX process-group/SIGKILL semantics; Windows uses taskkill")
 def test_b17_kill_tree_kills_sigterm_ignoring_grandchild():
     child = ("import os, signal, subprocess, sys, time\n"
              "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -247,7 +358,7 @@ def test_b17_kill_tree_kills_sigterm_ignoring_grandchild():
     finally:
         for pid in (p.pid,):
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             except OSError:
                 pass
 
@@ -255,16 +366,19 @@ def test_b17_kill_tree_kills_sigterm_ignoring_grandchild():
 def test_b18_split_command_template_rejects_literal_braces():
     with pytest.raises(ValueError, match="invalid command template"):
         split_command_template('tool --opt={"a": 1} {images}', images="/tmp/x", output="/tmp/o")
-    # {{ }} escapes survive as literal braces (shlex strips the double quotes, as a shell would).
+    # {{ }} escapes survive as literal braces.  POSIX shlex strips the double quotes, as a shell
+    # would; Windows shlex (posix=False) preserves the interior quotes.
+    expected_opt = '--opt={"a":1}' if os.name == "nt" else "--opt={a:1}"
     assert split_command_template('tool --opt={{"a":1}} {images}', images="/tmp/x", output="/tmp/o") == [
-        "tool", '--opt={a:1}', "/tmp/x"]
+        "tool", expected_opt, "/tmp/x"]
 
 
 def test_b18_grog3d_mid_token_images_rejected():
     with pytest.raises(ValueError, match="standalone token"):
         build_command("grog3d --images={images} --out {output}", [Path("/a.png")], {"output": "/tmp/o"})
     assert build_command("grog3d {images} --out {output}", [Path("/a.png"), Path("/b.png")],
-                         {"output": "/tmp/o"}) == ["grog3d", "/a.png", "/b.png", "--out", "/tmp/o"]
+                         {"output": "/tmp/o"}) == ["grog3d", str(Path("/a.png")), str(Path("/b.png")),
+                                                   "--out", "/tmp/o"]
 
 
 def test_b18_empty_frames_and_empty_png_dir_raise_descriptive_errors(tmp_path):
