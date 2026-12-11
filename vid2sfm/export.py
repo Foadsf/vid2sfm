@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 
 import datetime as _dt
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -226,16 +227,20 @@ def _validate_step_mesh(vertices: np.ndarray, faces: np.ndarray) -> Tuple[np.nda
     return v, f
 
 
+_STEP_DIMENSIONLESS_UNIT = "( CONTEXT_DEPENDENT_UNIT('dimensionless') LENGTH_UNIT() NAMED_UNIT(*) )"
+_STEP_MM_UNIT_RE = re.compile(r"\(\s*LENGTH_UNIT\(\)\s+NAMED_UNIT\(\*\)\s+SI_UNIT\(\.MILLI\.,\.METRE\.\)\s*\)")
+
+
 def export_step(vertices: np.ndarray, faces: np.ndarray, path: Path, unit: str = "mm",
                 prefer_ocp: bool = True) -> str:
     """Write STEP; returns the writer used ('OCP AP242 tessellated' or 'native AP214 faceted B-rep').
 
-    Metric ``mm``/``m`` models may use OCP.  Other units (notably up-to-scale ``Sim(3)``) use the
-    native writer, which records an explicitly dimensionless length unit rather than claiming a
-    metric unit or refusing the export.
+    Metric ``mm``/``cm``/``m`` models carry the matching SI length unit; other units (notably
+    up-to-scale ``Sim(3)``) record an explicitly dimensionless context-dependent length unit so
+    downstream CAD never mistakes arbitrary scale for metres.
     """
     v, f = _validate_step_mesh(vertices, faces)
-    if prefer_ocp and unit in ("mm", "m"):
+    if prefer_ocp:
         try:
             if _export_step_ocp(v, f, path, unit):
                 return "OCP AP242 tessellated"
@@ -263,22 +268,37 @@ def _export_step_ocp(vertices: np.ndarray, faces: np.ndarray, path: Path, unit: 
     BRep_Builder().MakeFace(face, poly)
     # A writer must exist first: constructing it registers the write.step.* static parameters, and
     # SetIVal/SetCVal on a not-yet-registered name fail silently (first export in a process = empty
-    # file).  Use a dummy for registration, set the statics, then construct the writer we use.
+    # file).  Save and restore the global unit statics so one export never rescales later OCCT I/O.
     STEPControl_Writer()
-    ok_schema = Interface_Static.SetCVal_s("write.step.schema", "AP242DIS")
-    # 2 = "OnNoBRep": write the triangulation as AP242 tessellated geometry.  Mode 1 (used by the
-    # design document) silently drops a surface-less face and produces a STEP with zero faces.
-    ok_tess = Interface_Static.SetIVal_s("write.step.tessellated", 2)
-    # Coordinates are already in `unit`; tell OCCT both the model and file unit so it labels them
-    # correctly without rescaling.  (Non-metric units never reach this writer: see export_step.)
-    occt_unit = "MM" if unit == "mm" else "M"
-    ok_model_unit = Interface_Static.SetCVal_s("xstep.cascade.unit", occt_unit)
-    ok_file_unit = Interface_Static.SetCVal_s("write.step.unit", occt_unit)
-    if not (ok_schema and ok_tess and ok_model_unit and ok_file_unit):
-        return False
-    w = STEPControl_Writer()
-    w.Transfer(face, STEPControl_AsIs)
-    return w.Write(str(path)) == IFSelect_RetDone
+    prev_model_unit = Interface_Static.CVal_s("xstep.cascade.unit")
+    prev_file_unit = Interface_Static.CVal_s("write.step.unit")
+    occt_unit = {"mm": "MM", "cm": "CM", "m": "M"}.get(unit, "MM")
+    try:
+        ok_schema = Interface_Static.SetCVal_s("write.step.schema", "AP242DIS")
+        # 2 = "OnNoBRep": write the triangulation as AP242 tessellated geometry.  Mode 1 (used by the
+        # design document) silently drops a surface-less face and produces a STEP with zero faces.
+        ok_tess = Interface_Static.SetIVal_s("write.step.tessellated", 2)
+        ok_model_unit = Interface_Static.SetCVal_s("xstep.cascade.unit", occt_unit)
+        ok_file_unit = Interface_Static.SetCVal_s("write.step.unit", occt_unit)
+        if not (ok_schema and ok_tess and ok_model_unit and ok_file_unit):
+            return False
+        w = STEPControl_Writer()
+        w.Transfer(face, STEPControl_AsIs)
+        if w.Write(str(path)) != IFSelect_RetDone:
+            return False
+    finally:
+        if prev_model_unit:
+            Interface_Static.SetCVal_s("xstep.cascade.unit", prev_model_unit)
+        if prev_file_unit:
+            Interface_Static.SetCVal_s("write.step.unit", prev_file_unit)
+    if unit not in ("mm", "cm", "m"):
+        txt = Path(path).read_text(encoding="ascii")
+        txt, replaced = _STEP_MM_UNIT_RE.subn(_STEP_DIMENSIONLESS_UNIT, txt)
+        if replaced == 0:
+            Path(path).unlink(missing_ok=True)
+            return False
+        Path(path).write_text(txt, encoding="ascii")
+    return True
 
 
 def _export_step_native(vertices: np.ndarray, faces: np.ndarray, path: Path, unit: str) -> None:
@@ -395,12 +415,11 @@ def export_mesh_suite(vertices: np.ndarray, faces: np.ndarray, colors: Optional[
             if fmt == "step":
                 writer = export_step(v, f, dst, unit=unit)
                 written.append(str(dst))
-                if writer.startswith("native"):
-                    if unit in ("mm", "m"):
-                        skipped["step-note"] = "OCP not installed: wrote native AP214 faceted B-rep"
-                    else:
-                        skipped["step-note"] = (f"non-metric model (unit {unit!r}): wrote native AP214 "
-                                                "faceted B-rep with a dimensionless length unit")
+                if unit not in ("mm", "cm", "m"):
+                    skipped["step-note"] = (f"non-metric model (unit {unit!r}): wrote {writer} "
+                                            "with a dimensionless length unit")
+                elif writer.startswith("native"):
+                    skipped["step-note"] = "OCP not installed: wrote native AP214 faceted B-rep"
             elif fmt == "x3d":
                 _export_x3d(v, f, c, dst)
                 written.append(str(dst))

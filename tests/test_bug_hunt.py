@@ -173,6 +173,7 @@ def test_b8_stage1_recompute_emits_each_diagnostic_once(tmp_path, monkeypatch, c
     with pytest.raises(RuntimeError, match="Only 1 keyframes survived"):
         run_pipeline(cfg, PipelineCallbacks(on_diagnostic=seen.append))
     assert seen == [diag]
+    assert (kf_dir / diag.filename).is_file()
 
 
 def test_b9_step_refuses_degenerate_mesh_for_both_writers(tmp_path, monkeypatch):
@@ -332,11 +333,31 @@ def test_b16_mesh_suite_writes_dimensionless_step_for_nonmetric_model(tmp_path):
     step = (tmp_path / "model.step").read_text(encoding="ascii")
     assert "CONTEXT_DEPENDENT_UNIT('dimensionless')" in step
     assert ".METRE." not in step
-    assert step.count("FACE_SURFACE(") == len(f)
+    if importlib.util.find_spec("OCP") is not None:
+        from step_probe import step_stats
+        st = step_stats(str(tmp_path / "model.step"))
+        assert st["ok"] and st["triangles"] == len(f), st
+        assert np.allclose(st["bbox"][:3], [0., 0., 0.], atol=1e-4)
+        assert np.allclose(st["bbox"][3:], [1., 1., 1.], atol=1e-4)
+
+    native_path = tmp_path / "native_sim3.step"
+    export_step(v, f, native_path, unit="Sim(3)", prefer_ocp=False)
+    native_step = native_path.read_text(encoding="ascii")
+    assert "CONTEXT_DEPENDENT_UNIT('dimensionless')" in native_step
+    assert ".METRE." not in native_step
+    assert native_step.count("FACE_SURFACE(") == len(f)
 
     written, _sk = export_mesh_suite(v, f, None, tmp_path, ["step"], unit="mm")
     assert written and (tmp_path / "model.step").exists()
     assert ".MILLI.,.METRE." in (tmp_path / "model.step").read_text(encoding="ascii")
+
+    # Exporting in metres must restore OCCT's global unit statics so later mm reads are not rescaled.
+    if importlib.util.find_spec("OCP") is not None:
+        from step_probe import step_stats
+        export_step(v, f, tmp_path / "metres.step", unit="m")
+        assert "SI_UNIT($,.METRE.)" in (tmp_path / "metres.step").read_text(encoding="ascii")
+        st_mm = step_stats(str(tmp_path / "model.step"))
+        assert st_mm["ok"] and np.allclose(st_mm["bbox"][3:], [1., 1., 1.], atol=1e-4), st_mm
 
 
 @pytest.mark.skipif(sys.platform == "win32",
