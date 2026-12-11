@@ -114,6 +114,20 @@ a = Analysis(
     excludes=excludes,
 )
 
+conda_prefix = os.environ.get("CONDA_PREFIX")
+if conda_prefix:
+    conda_lib = Path(conda_prefix) / "lib"
+    if conda_lib.is_dir():
+        # In conda-forge builds (linux-arm64, macos-x86_64), prefer the environment's own
+        # top-level shared libraries over older host copies (e.g. OpenSSL 3.2+ vs Ubuntu's 3.0).
+        rebound = []
+        for dest, src, kind in a.binaries:
+            if "/" not in dest and "\\" not in dest and (conda_lib / dest).is_file():
+                rebound.append((dest, str((conda_lib / dest).resolve()), kind))
+            else:
+                rebound.append((dest, src, kind))
+        a.binaries = rebound
+
 if sys.platform.startswith("linux"):
     # Never bundle host graphics, OpenCL, Vulkan, CUDA, X11, Wayland, font, dbus, or compiler
     # runtime libraries: they must match the user's drivers and desktop (AppImage excludelist).
