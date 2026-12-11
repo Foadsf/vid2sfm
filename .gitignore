@@ -15,7 +15,9 @@ _work/
 release/
 packaging/build/
 packaging/dist/
-packaging/unzipped/
+packaging/dmg_root/
+packaging/dmg_mnt/
+packaging/unpacked/
 build.out
 *.mp4
 *.mov
