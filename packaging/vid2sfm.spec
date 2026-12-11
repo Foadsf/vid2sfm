@@ -129,20 +129,26 @@ if conda_prefix:
         a.binaries = rebound
 
 if sys.platform.startswith("linux"):
-    # Never bundle host graphics, OpenCL, Vulkan, CUDA, X11, Wayland, font, dbus, or compiler
-    # runtime libraries: they must match the user's drivers and desktop (AppImage excludelist).
+    # Never bundle host graphics, OpenCL, Vulkan, CUDA, X11, Wayland, audio, or system-bus drivers:
+    # they must always bind to the user's own hardware and desktop.
     LINUX_SYSTEM = (
         "libGL.so", "libGLX.so", "libGLdispatch.so", "libOpenGL.so", "libEGL.so", "libGLESv2.so", "libgbm.so",
         "libOpenCL.so", "libvulkan.so", "libcuda.so", "libcudart.so", "libnvidia-",
         "libdrm.so", "libX11.so", "libX11-xcb.so", "libxcb.so", "libxcb-glx.so", "libxcb-dri2.so", "libxcb-dri3.so",
         "libxcb-present.so", "libxcb-sync.so", "libxshmfence.so", "libXext.so", "libXau.so", "libXdmcp.so",
-        "libfontconfig.so", "libfreetype.so", "libexpat.so", "libdbus-1.so", "libasound.so", "libwayland-",
-        "libglib-2.0.so", "libgobject-2.0.so", "libgio-2.0.so", "libgmodule-2.0.so", "libgthread-2.0.so",
-        "libpcre.so", "libpcre2-8.so", "libuuid.so", "libsystemd.so", "libudev.so",
-        "libz.so", "libzstd.so",
+        "libdbus-1.so", "libasound.so", "libwayland-", "libsystemd.so", "libudev.so",
     )
-    if not os.environ.get("VID2SFM_BUNDLE_LIBSTDCXX"):
-        LINUX_SYSTEM = LINUX_SYSTEM + ("libstdc++.so", "libgcc_s.so")
+    if not conda_prefix:
+        # Non-conda builds (Ubuntu 22.04 + PyPI wheels) also exclude host font/glib/C++ runtimes
+        # (AppImage excludelist) so an older build-host libstdc++ never shadows the user's Mesa LLVM.
+        # Conda-forge builds (linux-arm64) ship a newer, self-consistent runtime stack required by
+        # pycolmap's transitive C++ deps (e.g. libonnxruntime, libpangoft2), so those stay bundled.
+        LINUX_SYSTEM = LINUX_SYSTEM + (
+            "libfontconfig.so", "libfreetype.so", "libexpat.so",
+            "libglib-2.0.so", "libgobject-2.0.so", "libgio-2.0.so", "libgmodule-2.0.so", "libgthread-2.0.so",
+            "libpcre.so", "libpcre2-8.so", "libuuid.so",
+            "libstdc++.so", "libgcc_s.so", "libz.so", "libzstd.so",
+        )
     a.binaries = [b for b in a.binaries if not Path(b[0]).name.startswith(LINUX_SYSTEM)]
 elif sys.platform == "win32":
     # Never bundle GPU vendor or OS graphics/compute drivers on Windows.

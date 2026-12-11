@@ -74,8 +74,6 @@ jobs:
         if: matrix.installer == 'mamba'
         id: build_mamba
         shell: bash
-        env:
-          VID2SFM_BUNDLE_LIBSTDCXX: ${{ runner.os == 'Linux' && '1' || '' }}
         run: |
           micromamba run -n build python -m pip install --no-deps .
           micromamba run -n build python -m pip install \
