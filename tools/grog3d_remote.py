@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,43 @@ def say(msg: str) -> None:
 def sh(cmd, **kw) -> subprocess.CompletedProcess:
     say("$ " + (cmd if isinstance(cmd, str) else " ".join(map(str, cmd))))
     return subprocess.run(cmd, check=True, shell=isinstance(cmd, str), **kw)
+
+
+def extension_archs(env_dir: Path, runner=subprocess.run) -> str:
+    """SASS architectures in the compiled extensions, without shell word-splitting paths.
+
+    The environment path (and extension filenames) may contain spaces, so discovery stays in
+    Python and cuobjdump receives each path as one argv entry.
+    """
+    lines = []
+    pattern = re.compile(r"cumesh|flex_gemm|trellis2|nvdiffrast|flash_attn", re.IGNORECASE)
+    for path in sorted(Path(env_dir).rglob("*.so")):
+        if "site-packages" not in path.parts or not pattern.search(str(path)):
+            continue
+        try:
+            out = runner(["cuobjdump", "--list-elf", str(path)], capture_output=True, text=True).stdout
+        except OSError:
+            return ""
+        archs = sorted(set(re.findall(r"sm_[0-9a-z]+", out)))
+        lines.append(f"{path.name}: {' '.join(archs)}")
+    return "\n".join(lines)
+
+
+def write_output_zip(work: Path) -> Path:
+    """Zip report, detached-run log (when present), and meshes with portable entry names."""
+    work = Path(work)
+    zip_path = work / "grog3d_out.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        # Detached callers redirect stdout/stderr to <work>/job.log; include it when it exists.
+        for p in [work / "report.json", work / "job.log"]:
+            if p.is_file():
+                z.write(p, p.name)
+        out = work / "out"
+        if out.is_dir():
+            for p in sorted(out.rglob("*")):
+                if p.is_file() and p.suffix.lower() in (".ply", ".glb", ".json", ".txt"):
+                    z.write(p, "out/" + p.relative_to(out).as_posix())
+    return zip_path
 
 
 def gpu_report() -> dict:
@@ -97,11 +135,7 @@ def main() -> int:
         report["install_s"] = round(time.time() - t, 1)
 
         # Which GPU architectures the compiled extensions carry (the Space builds for its own GPU).
-        arch = subprocess.run(
-            f"for f in $(find {env_dir}/lib -name '*.so' -path '*site-packages*' | grep -Ei "
-            f"'cumesh|flex_gemm|trellis2|nvdiffrast|flash_attn'); do echo \"$(basename $f): $(cuobjdump --list-elf $f "
-            f"2>/dev/null | grep -o 'sm_[0-9a-z]*' | sort -u | tr '\\n' ' ')\"; done",
-            shell=True, capture_output=True, text=True).stdout.strip()
+        arch = extension_archs(env_dir)
         report["extension_archs"] = arch
         say("extension SASS architectures:\n" + (arch or "(cuobjdump unavailable)"))
 
@@ -129,7 +163,7 @@ def main() -> int:
         peak = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
                               capture_output=True, text=True).stdout.strip()
         report["gpu_memory_used_after_mb"] = peak
-        report["outputs"] = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
+        report["outputs"] = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
         say(f"Grog3D finished in {report['grog3d_s']} s: {report['outputs']}")
         status = "DONE"
     except BaseException as exc:  # noqa: BLE001 - record any failure, including SystemExit
@@ -138,15 +172,7 @@ def main() -> int:
         status = "FAILED"
     report["total_s"] = round(time.time() - t0, 1)
     (work / "report.json").write_text(json.dumps(report, indent=2))
-    with zipfile.ZipFile(work / "grog3d_out.zip", "w", zipfile.ZIP_DEFLATED) as z:
-        for p in [work / "report.json", work / "job.log"]:
-            if p.is_file():
-                z.write(p, p.name)
-        out = work / "out"
-        if out.is_dir():
-            for p in out.rglob("*"):
-                if p.is_file() and p.suffix.lower() in (".ply", ".glb", ".json", ".txt"):
-                    z.write(p, "out/" + str(p.relative_to(out)))
+    write_output_zip(work)
     (work / status).write_text(json.dumps(report))
     return 0 if status == "DONE" else 1
 

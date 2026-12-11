@@ -139,6 +139,15 @@ class HeterogeneousSharpnessScorer:
         cl.enqueue_copy(self.queue, out, self._buf_out, is_blocking=True)
         return out.sum(axis=1, dtype=np.float64) / float((h - 2) * (w - 2))
 
+    def _gpu_or_cpu(self, stack: np.ndarray) -> np.ndarray:
+        """Run one batch on the device, falling back to the CPU (and dropping the device) on any failure."""
+        try:
+            return self._gpu(stack)
+        except Exception as exc:  # driver reset, allocation failure, kernel error mid-run
+            self._decided = "cpu"
+            self.stats["dropped"] = f"device failed mid-run, fell back to CPU: {type(exc).__name__}: {exc}"
+            return np.array([score_numpy(im) for im in stack])
+
     def _choose(self, stack: np.ndarray) -> Optional[np.ndarray]:
         """Measured dispatch on the first large batch; returns that batch's result."""
         mode = dispatch_mode()
@@ -149,9 +158,21 @@ class HeterogeneousSharpnessScorer:
         t0 = time.perf_counter()
         cpu = np.array([score_numpy(im) for im in stack])
         t_cpu = time.perf_counter() - t0
-        self._gpu(stack)  # warm-up: first launch includes driver JIT and allocation
+        try:
+            self._gpu(stack)  # warm-up: first launch includes driver JIT and allocation
+        except Exception as exc:
+            self._decided = "cpu"
+            self.stats["dropped"] = f"device failed during warm-up, fell back to CPU: {type(exc).__name__}: {exc}"
+            self.stats["calibration"] = {"mode": "measure", "chosen": "cpu"}
+            return cpu
         t0 = time.perf_counter()
-        gpu = self._gpu(stack)
+        try:
+            gpu = self._gpu(stack)
+        except Exception as exc:
+            self._decided = "cpu"
+            self.stats["dropped"] = f"device failed during calibration, fell back to CPU: {type(exc).__name__}: {exc}"
+            self.stats["calibration"] = {"mode": "measure", "chosen": "cpu"}
+            return cpu
         t_gpu = time.perf_counter() - t0
         rel = float(np.max(np.abs(gpu - cpu) / np.maximum(np.abs(cpu), 1e-30)))
         ok = rel <= AGREE_RTOL
@@ -171,14 +192,23 @@ class HeterogeneousSharpnessScorer:
         for k, im in enumerate(imgs):
             groups.setdefault(im.shape[:2], []).append(k)
         for (h, w), idx in groups.items():
+            if h < 3 or w < 3:
+                continue  # no interior pixel exists for a Sobel kernel; score stays 0.0
             if h < 4 or w < 4:
+                # A 3xN / Nx3 frame still has a 1-pixel interior; score it on the CPU instead of
+                # silently leaving 0.0 (which made keyframe selection tie on the first candidate).
+                res = np.array([score_numpy(imgs[k]) for k in idx])
+                self.stats["cpu_images"] = int(self.stats["cpu_images"]) + len(idx)  # type: ignore[arg-type]
+                for k, v in zip(idx, res):
+                    out[k] = float(v)
                 continue
             use_gpu = self.is_accelerated and h * w * len(idx) >= gpu_min_elems() and self._decided != "cpu"
             if use_gpu:
                 stack = np.stack([imgs[k] for k in idx])
                 res = self._choose(stack) if self._decided is None else None
                 if res is None:
-                    res = self._gpu(stack) if self._decided == "gpu" else np.array([score_numpy(im) for im in stack])
+                    res = self._gpu_or_cpu(stack) if self._decided == "gpu" else np.array(
+                        [score_numpy(im) for im in stack])
                 if self._decided == "gpu":
                     self.stats["gpu_images"] = int(self.stats["gpu_images"]) + len(idx)  # type: ignore[arg-type]
                 else:

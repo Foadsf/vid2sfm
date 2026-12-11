@@ -164,6 +164,12 @@ def _intrinsics_from_args(a: argparse.Namespace) -> dict:
 
 
 def config_from_args(a: argparse.Namespace) -> PipelineConfig:
+    for name, value, minimum in (("--match-window", a.match_window, 1), ("--ba-iterations", a.ba_iterations, 1),
+                                 ("--max-features", a.max_features, 1), ("--poisson-depth", a.poisson_depth, 1)):
+        if value < minimum:
+            raise ValueError(f"{name} must be >= {minimum} (got {value})")
+    if a.fps_cap <= 0:
+        raise ValueError(f"--fps-cap must be positive (got {a.fps_cap})")
     return PipelineConfig(
         **_intrinsics_from_args(a),
         video_paths=tuple(a.videos), output_dir=a.output_dir or "", sfm_algo=a.sfm_algo, matcher=a.matcher,

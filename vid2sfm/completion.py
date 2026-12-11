@@ -370,9 +370,15 @@ def label_provenance(vertices: np.ndarray, observed_xyz: np.ndarray, vol: Observ
     v = np.asarray(vertices, np.float64)
     if not len(v):
         return np.zeros(0, np.uint8)
-    dist, _ = cKDTree(observed_xyz).query(v, k=1, distance_upper_bound=tol * 1.0001)
+    observed = np.asarray(observed_xyz, np.float64)
     out = np.full(len(v), GENERATED, np.uint8)
-    near = np.isfinite(dist)
+    if len(observed):
+        dist, _ = cKDTree(observed).query(v, k=1, distance_upper_bound=tol * 1.0001)
+        near = np.isfinite(dist)
+    else:
+        # No measured points means nothing can be OBSERVED, but the volume can still prove that a
+        # vertex lies in space a camera saw through, so CONFLICT labelling must still run.
+        near = np.zeros(len(v), bool)
     out[near] = OBSERVED
     out[~near & (vol.label_at(v) == FREE)] = CONFLICT
     return out

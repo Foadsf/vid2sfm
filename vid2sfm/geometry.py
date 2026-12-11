@@ -34,7 +34,12 @@ EXACT_BA_MODELS = (0, 1, 2, 3, 4, 6)
 def qvec_to_rotmat(q: np.ndarray) -> np.ndarray:
     """Unit quaternion (w, x, y, z) -> 3x3 rotation matrix."""
     q = np.asarray(q, dtype=np.float64)
-    q = q / np.linalg.norm(q)
+    if q.shape != (4,) or not np.isfinite(q).all():
+        raise ValueError(f"quaternion must be 4 finite numbers (got shape {q.shape}, values {q!r})")
+    n = float(np.linalg.norm(q))
+    if n < 1e-12:
+        raise ValueError(f"quaternion has (near-)zero norm ({n:.3g}); a rotation cannot be recovered from it")
+    q = q / n
     w, x, y, z = q
     return np.array(
         [

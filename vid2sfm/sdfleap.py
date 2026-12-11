@@ -134,7 +134,9 @@ def _alpha_for(store: MutableSceneStore, image_name: str, rgba_dir: Path, K_new:
     a = cv2.imread(str(cut), cv2.IMREAD_UNCHANGED)
     if a is None or a.ndim != 3 or a.shape[2] != 4:
         return None
-    im = next(i for i in store.images.values() if i.name == image_name)
+    im = next((i for i in store.images.values() if i.name == image_name), None)
+    if im is None:
+        return None  # mask exists but the frame is not in the store: no alpha to return
     cam = store.cameras[im.camera_id]
     full, _ = params_to_full(cam.model_id, cam.params, cam.width, cam.height)
     K = np.array([[full[0], 0, full[2]], [0, full[1], full[3]], [0, 0, 1]])
@@ -340,7 +342,13 @@ def surface_agreement(points: np.ndarray, vertices: np.ndarray, faces: np.ndarra
     smp, _, _ = sample_mesh_surface(vertices, faces, n_samples)
     if not len(smp):
         smp = np.asarray(vertices, np.float64)
-    d, _ = cKDTree(smp).query(np.asarray(points, np.float64), k=1)
+    points = np.asarray(points, np.float64)
+    if not len(smp) or not len(points):
+        # Nothing to compare against (empty mesh / no points): agreement is 0, not a crash or a
+        # median/p90 computed from an empty / infinite distance array.
+        return {"within_tolerance": 0.0, "median": float("nan"), "p90": float("nan"),
+                "tolerance": float(tol), "points": int(len(points))}
+    d, _ = cKDTree(smp).query(points, k=1)
     return {"within_tolerance": round(float(np.mean(d <= tol)), 4), "median": float(np.median(d)),
             "p90": float(np.percentile(d, 90)), "tolerance": float(tol), "points": int(len(d))}
 

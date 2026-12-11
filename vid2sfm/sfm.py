@@ -116,6 +116,8 @@ def backend_availability() -> Dict[str, str]:
 
 def sequential_pairs(n: int, window: int = 12, loop_stride: bool = True) -> List[Tuple[int, int]]:
     """Sequential window + exponential-stride loop-closure candidate pairs."""
+    if window < 1:
+        raise ValueError(f"match window must be >= 1 (got {window}); a window of 0 never advances the stride")
     pairs = set()
     for i in range(n):
         for step in range(1, window + 1):
@@ -183,6 +185,8 @@ def build_verified_database(
 ) -> ViewGraphStats:
     """`focal_px` (pixels at frame resolution) writes known intrinsics with prior_focal_length set."""
     frames = [Path(f) for f in frames]
+    if not frames:
+        raise ValueError("build_verified_database: no frames given (need at least 2 images)")
     prior: Optional[List[float]] = None
     if focal_px:
         h0, w0 = _read_gray(frames[0]).shape[:2]
@@ -452,7 +456,10 @@ def _run_openmvg(frames_dir, work_dir, sparse_root, cancel, on_log) -> Path:
     out_txt = sparse_root / "openmvg_colmap"
     for d in (m_dir, o_dir, out_txt):
         d.mkdir(parents=True, exist_ok=True)
-    sample = next(iter(sorted(Path(frames_dir).glob("*.png"))))
+    pngs = sorted(Path(frames_dir).glob("*.png"))
+    if not pngs:
+        raise FileNotFoundError(f"openmvg: no keyframe PNGs in {frames_dir}")
+    sample = pngs[0]
     h, w = cv2.imread(str(sample), cv2.IMREAD_UNCHANGED).shape[:2]
     f_px = str(1.2 * max(w, h))
     sfm_json = m_dir / "sfm_data.json"
