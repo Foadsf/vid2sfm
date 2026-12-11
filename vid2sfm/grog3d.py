@@ -36,7 +36,7 @@ import numpy as np
 from .completion import (MIN_SURFACE_AGREEMENT, label_and_write, load_mesh, sample_mesh_surface,
                          write_completion_package)
 from .geometry import params_to_full, qvec_to_rotmat
-from .grog3d_vggt import correspondences, robust_similarity, umeyama
+from .grog3d_vggt import correspondences, robust_similarity, umeyama, view_points
 from .runtime import CancelToken, run_preemptible, split_command_template
 from .scene import MutableSceneStore
 
@@ -238,34 +238,133 @@ def register_mesh(vertices: np.ndarray, faces: np.ndarray, points_cam: np.ndarra
     return T, info
 
 
+MIN_VIEW_PAIRS = 20
+
+
+def piecewise_vggt_map(geom: Dict[str, np.ndarray], sfm: Dict[str, np.ndarray], vertices: np.ndarray,
+                       power: float = 2.0, eps_frac: float = 0.005, view_trees=None
+                       ) -> Tuple[np.ndarray, Dict[str, object]]:
+    """Grog3D's mesh in the SfM reference camera's frame, bent to follow VGGT-Omega's per-view errors.
+
+    VGGT places each view with its own small pose and depth-scale error, so one similarity cannot fit them all.
+    Each view's exact pairs (VGGT point at an SfM point's pixel) give that view its own similarity; a vertex
+    moves by the inverse-distance blend (to each view's VGGT points, power `power`) of those similarities, so
+    surface near a view follows that view and generated surface in between is interpolated.  Views with fewer
+    than MIN_VIEW_PAIRS pairs use the global similarity."""
+    from scipy.spatial import cKDTree
+
+    src, dst, vid = correspondences(geom, sfm)
+    sg, Rg, tg, _ = robust_similarity(src, dst)
+    V = len(sfm["R"])
+    sims, per = [], []
+    for i in range(V):
+        k = vid == i
+        if int(k.sum()) >= MIN_VIEW_PAIRS:
+            s, R, t, res = robust_similarity(src[k], dst[k])
+            per.append({"pairs": int(k.sum()), "scale": float(s), "rotation_vs_global_deg": _rot_deg(R @ Rg.T),
+                        "median_pair_residual": float(np.median(res))})
+        else:
+            s, R, t = sg, Rg, tg
+            per.append({"pairs": int(k.sum()), "fallback": "global similarity"})
+        sims.append((s, R, t))
+    v = np.asarray(vertices, np.float64)
+    trees = view_trees or [cKDTree(view_points(geom, i)) for i in range(V)]
+    side = float(np.ptp(v, axis=0).max()) if len(v) else 1.0
+    dist = np.column_stack([trees[i].query(v)[0] for i in range(V)])
+    w = 1.0 / (dist + eps_frac * side) ** power
+    w /= w.sum(1, keepdims=True)
+    out = np.zeros_like(v)
+    for i, (s, R, t) in enumerate(sims):
+        out += w[:, i:i + 1] * (s * v @ R.T + t)
+    return out, {"global_scale": float(sg), "views": per, "power": power}
+
+
+def _edge_stretch(f: np.ndarray, a: np.ndarray, b: np.ndarray) -> Dict[str, float]:
+    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    la = np.linalg.norm(a[e[:, 0]] - a[e[:, 1]], axis=1)
+    lb = np.linalg.norm(b[e[:, 0]] - b[e[:, 1]], axis=1)
+    r = la / np.maximum(lb, 1e-12)
+    return {"p1": float(np.percentile(r, 1)), "median": float(np.median(r)), "p99": float(np.percentile(r, 99))}
+
+
+def _seen_agreement(vertices: np.ndarray, faces: np.ndarray, points_cam: np.ndarray, test: np.ndarray,
+                    tol: float, seed: int = 0) -> float:
+    from scipy.spatial import cKDTree
+
+    smp, _, _ = sample_mesh_surface(vertices, faces, 200_000, seed)
+    if not len(smp) or not test.any():
+        return 0.0
+    d, _ = cKDTree(smp).query(points_cam[test], k=1)
+    return float(np.mean(d <= tol))
+
+
 def register_by_vggt(geom: Dict[str, np.ndarray], sfm: Dict[str, np.ndarray], vertices: np.ndarray,
                      faces: np.ndarray, points_cam: np.ndarray, ref_mask: np.ndarray, tol: float,
-                     n_samples: int = 200_000, seed: int = 0) -> Tuple[np.ndarray, Dict[str, object]]:
-    """Similarity from Grog3D's frame (VGGT-Omega's camera 0) to the SfM reference camera, fitted on exact
-    pairs: VGGT's point at the pixel where each SfM point appears in each view.  The mesh only enters the fit
-    statistics, so generated geometry cannot pull the registration.  ICP from this start is reported as a
-    diagnostic of how far the mesh itself departs from the SfM points (`icp_refinement_deg`)."""
+                     n_samples: int = 200_000, seed: int = 0
+                     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
+    """Place Grog3D's mesh (VGGT-Omega's camera-0 frame) in the SfM reference camera frame, using VGGT's saved
+    geometry.  Two candidates: ICP from the reference pose, and the per-view piecewise map from exact pairs
+    (`piecewise_vggt_map`).  Each is fitted on one half of the SfM points and scored on the other half (both
+    ways); the better held-out agreement wins and is refitted on all points.  Neither candidate is scored on
+    the points it was fitted to.  On the office clip VGGT's four views disagreed with the SfM poses by 2-7 deg,
+    so the single similarity from the pairs scored 51 % held out, ICP 78 % and the piecewise map 81 %.
+
+    Returns (vertices in the reference camera frame, approximate 4x4 similarity mesh -> reference camera, info)."""
+    from scipy.spatial import cKDTree
+
     src, dst, vid = correspondences(geom, sfm)
+    V = len(sfm["R"])
     if len(src) < 10:
-        return np.eye(4), {"method": "vggt correspondences", "accepted": False, "pairs": int(len(src)),
-                           "reason": f"only {len(src)} confident VGGT/SfM correspondences"}
-    s, R, t, res = robust_similarity(src, dst)
-    smp, _, _ = sample_mesh_surface(vertices, faces, n_samples, seed)
-    if not len(smp):
-        smp = np.asarray(vertices, np.float64)
-    T = np.eye(4)
-    T[:3, :3], T[:3, 3] = s * R, t
-    _T_icp, icp = register_mesh(vertices, faces, points_cam, ref_mask, tol, n_samples=n_samples, seed=seed,
-                                init=(s, R, t))
-    info: Dict[str, object] = {
-        "method": "vggt correspondences", "pairs": int(len(src)), "scale": float(s),
-        "pair_residual_median": float(np.median(res)), "pair_residual_p80": float(np.quantile(res, 0.8)),
-        "pair_inliers": round(float(np.mean(res <= tol)), 4),
-        "pair_inliers_per_view": [round(float(np.mean(res[vid == i] <= tol)), 4) if np.any(vid == i) else None
-                                  for i in range(len(sfm["R"]))],
-        "icp_refinement_deg": icp.get("rotation_deg"), "icp_refinement_inliers": icp.get("inlier_fraction"),
-        **mesh_fit(smp, s, R, t, points_cam, ref_mask, tol)}
-    return T, info
+        T, info = register_mesh(vertices, faces, points_cam, ref_mask, tol, n_samples=n_samples, seed=seed)
+        info.update({"method": "ICP from the reference pose", "pairs": int(len(src)),
+                     "note": "too few VGGT/SfM pairs for the VGGT methods"})
+        return np.asarray(vertices) @ T[:3, :3].T + T[:3, 3], T, info
+    v = np.asarray(vertices, np.float64)
+    f = np.asarray(faces, np.int64)
+    trees = [cKDTree(view_points(geom, i)) for i in range(V)]
+    seen = np.zeros(len(points_cam), bool)
+    seen[sfm["obs_point"]] = True
+
+    def icp(train):
+        T, _ = register_mesh(v, f, points_cam[train], ref_mask[train], tol, n_samples=n_samples, seed=seed)
+        return v @ T[:3, :3].T + T[:3, 3]
+
+    def piecewise(train):
+        keep = train[sfm["obs_point"]]
+        sub = {**sfm, "obs_view": sfm["obs_view"][keep], "obs_point": sfm["obs_point"][keep]}
+        return piecewise_vggt_map(geom, sub, v, view_trees=trees)[0]
+
+    half = np.random.default_rng(seed).random(len(points_cam)) < 0.5
+    held: Dict[str, List[float]] = {"icp": [], "piecewise": []}
+    for train in (half, ~half):
+        test = ~train & seen
+        held["icp"].append(_seen_agreement(icp(train), f, points_cam, test, tol, seed))
+        held["piecewise"].append(_seen_agreement(piecewise(train), f, points_cam, test, tol, seed))
+    score = {k: float(np.mean(x)) for k, x in held.items()}
+    best = max(score, key=lambda k: score[k])
+    every = np.ones(len(points_cam), bool)
+    T_icp, icp_info = register_mesh(v, f, points_cam, ref_mask, tol, n_samples=n_samples, seed=seed)
+    sg, Rg, tg, res = robust_similarity(src, dst)
+    if best == "icp":
+        out, T = v @ T_icp[:3, :3].T + T_icp[:3, 3], T_icp
+        info: Dict[str, object] = {**icp_info, "method": "ICP from the reference pose (won held-out)"}
+    else:
+        out, pw = piecewise_vggt_map(geom, sfm, v, view_trees=trees)
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = sg * Rg, tg
+        smp, _, _ = sample_mesh_surface(out, f, n_samples, seed)
+        info = {"method": "VGGT per-view piecewise map (won held-out)", "scale": float(sg), **pw,
+                "edge_stretch_vs_global": _edge_stretch(f, out, sg * v @ Rg.T + tg),
+                "grog3d_to_world_note": "the mesh is bent per view; grog3d_to_world is the global pair "
+                                        "similarity only (approximate for a textured GLB)",
+                **mesh_fit(smp, 1.0, np.eye(3), np.zeros(3), points_cam, ref_mask, tol)}
+    info.update({"heldout_agreement": {k: round(s_, 4) for k, s_ in score.items()},
+                 "heldout_folds": {k: [round(x, 4) for x in xs] for k, xs in held.items()},
+                 "pairs": int(len(src)), "pair_inliers_global": round(float(np.mean(res <= tol)), 4),
+                 "pair_inliers_per_view_global": [round(float(np.mean(res[vid == i] <= tol)), 4)
+                                                  if np.any(vid == i) else None for i in range(V)],
+                 "icp_rotation_deg": icp_info.get("rotation_deg"), "points_fit": int(every.sum())})
+    return out, T, info
 
 
 # --------------------------------------------------------------------------- run
@@ -366,6 +465,7 @@ def import_grog3d(store: MutableSceneStore, out_dir: Path, mesh_path: Path, reso
     tol = 2.0 * vol.voxel_size
     grounding = mesh_path.parent / "grounding.json"
     geometry = mesh_path.parent / "vggt_geometry.npz"
+    v_ref = None  # vertices already placed in the reference camera frame (non-rigid methods)
     if grounding.is_file():
         # grounded run: Grog3D's frame is s * (SfM reference camera frame) by construction
         s = float(json.loads(grounding.read_text(encoding="utf-8"))["scale"])
@@ -378,13 +478,30 @@ def import_grog3d(store: MutableSceneStore, out_dir: Path, mesh_path: Path, reso
     elif geometry.is_file():
         with np.load(geometry) as z:
             geom = {k: z[k] for k in z.files}
-        T, fit = register_by_vggt(geom, sfm_views(store, ids), v, f, P @ Rw.T + tw, ref_mask, tol)
+        v_ref, T, fit = register_by_vggt(geom, sfm_views(store, ids), v, f, P @ Rw.T + tw, ref_mask, tol)
     else:
         T, fit = register_mesh(v, f, P @ Rw.T + tw, ref_mask, tol=tol)
         fit["method"] = "ICP from the reference pose"
     c2w = np.eye(4)
     c2w[:3, :3], c2w[:3, 3] = Rw.T, -Rw.T @ tw
     to_world = c2w @ T
+    if fit.get("scale"):
+        # per view: how many of the SfM points it saw lie on the placed mesh.  A view near zero means that part
+        # of the scene is missing or misplaced, whatever the overall figure says.
+        from scipy.spatial import cKDTree
+
+        vr = v_ref if v_ref is not None else v @ T[:3, :3].T + T[:3, 3]
+        smp, _, _ = sample_mesh_surface(vr, f, 200_000, 0)
+        d, _ = cKDTree(smp if len(smp) else vr).query(P @ Rw.T + tw, k=1)
+        sv = sfm_views(store, ids)
+        fit["inlier_fraction_per_view"] = {
+            store.images[iid].name: round(float(np.mean(d[np.unique(sv["obs_point"][sv["obs_view"] == k])] <= tol)), 4)
+            for k, iid in enumerate(ids) if np.any(sv["obs_view"] == k)}
+        weak = [n for n, x in fit["inlier_fraction_per_view"].items() if x < 0.2]
+        if weak:
+            fit["warning"] = (f"under 20% of the SfM points seen by {', '.join(weak)} lie on the mesh: that part of "
+                              "the scene is missing or misplaced")
+            say(f"[GROG3D] warning: {fit['warning']}")
     info: Dict[str, object] = {"views": [store.images[i].name for i in ids if i in store.images],
                                "reference": ref.name,
                                "tool_output": str(mesh_path), "registration": fit,
@@ -399,11 +516,13 @@ def import_grog3d(store: MutableSceneStore, out_dir: Path, mesh_path: Path, reso
     if not accepted:
         say(f"[GROG3D] registration rejected: {fit['reason']}; nothing labelled")
         return {"status": "rejected", **info}
-    turn = fit.get("rotation_deg", fit.get("icp_refinement_deg"))
     say(f"[GROG3D] registered ({fit.get('method')}): scale {fit['scale']:.4g}, "
-        f"{'ICP rotation' if 'rotation_deg' in fit else 'ICP would still turn it'} {float(turn or 0):.2f} deg, "
-        f"{100 * fit['inlier_fraction']:.1f}% of SfM points on the mesh")
-    vw = v @ to_world[:3, :3].T + to_world[:3, 3]
+        f"{100 * fit['inlier_fraction']:.1f}% of SfM points on the mesh"
+        + (f", held out: {fit['heldout_agreement']}" if "heldout_agreement" in fit else ""))
+    if v_ref is not None:
+        vw = v_ref @ c2w[:3, :3].T + c2w[:3, 3]
+    else:
+        vw = v @ to_world[:3, :3].T + to_world[:3, 3]
     stats = label_and_write(vw, f, rgb, surf, vol, work / "completed_provenance.ply", None, log)
     glb = sorted(mesh_path.parent.rglob("*.glb"))
     if glb:
@@ -474,7 +593,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 __all__: Sequence[str] = ("GROG3D_DEFAULT_CMD", "GROG3D_WEIGHT_LICENCE", "licence_check", "select_views",
                           "write_views", "sfm_views", "umeyama", "initial_scale", "mesh_fit", "register_mesh",
-                          "register_by_vggt", "build_command", "run_grog3d",
+                          "piecewise_vggt_map", "register_by_vggt", "build_command", "run_grog3d",
                           "prepare_grog3d", "import_grog3d", "load_output_store", "main")
 
 if __name__ == "__main__":

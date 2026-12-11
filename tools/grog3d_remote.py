@@ -121,7 +121,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--extra", default="", help="extra grog3d CLI arguments, one string")
     ap.add_argument("--ground", action="store_true",
-                    help="give Grog3D the SfM cameras instead of VGGT-Omega's (needs the VGGT driver in views.zip)")
+                    help="experimental, not recommended: give Grog3D the SfM cameras instead of VGGT-Omega's (on the "
+                         "office clip Grog3D then dropped the views whose points moved most; see the README)")
     ap.add_argument("--out-name", default="out", help="output folder under --work (several runs can share one VM)")
     a = ap.parse_args()
     work = Path(a.work)

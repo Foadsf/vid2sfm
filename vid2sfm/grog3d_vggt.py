@@ -10,10 +10,12 @@ The driver (`python grog3d_vggt.py ...`) wraps that function, without changing G
 * it always saves VGGT's geometry (`vggt_geometry.npz`).  Every SfM point has a known pixel in each view that
   saw it, so VGGT's 3D point at that pixel pairs with the SfM point exactly, and the import fits the similarity
   on those pairs instead of guessing nearest neighbours by ICP;
-* with --ground it swaps VGGT's cameras for the SfM poses (camera 0's frame, in VGGT's scale) and the SfM
-  intrinsics, and refits each view's depth map (scale and offset) to the SfM depths it saw.  Grog3D then
-  generates from points that agree with the SfM model across views, and its mesh comes back in the SfM
-  reference camera's frame up to the one recorded scale (`grounding.json`).
+* with --ground (experimental, not recommended) it swaps VGGT's cameras for the SfM poses (camera 0's frame, in
+  VGGT's scale) and the SfM intrinsics, and refits each view's depth map (scale and offset) to the SfM depths
+  it saw; the mesh then comes back in the SfM reference camera's frame up to one recorded scale
+  (`grounding.json`).  Measured on the office clip: Grog3D received the corrected points but generated almost
+  no surface for the two views whose points moved most; its flow models also read VGGT's camera tokens and
+  the image features, which still describe VGGT's own geometry.
 
 Pixel conventions: SfM intrinsics are COLMAP's (pixel centres at +0.5); Grog3D resizes each view to 512 rows
 (bilinear, align_corners=False) and unprojects at integer grid indices, so grid = colmap * scale - 0.5.
@@ -106,6 +108,16 @@ def vggt_points(geom: Dict[str, np.ndarray], i: int, uv: np.ndarray, d: np.ndarr
     cam = np.column_stack([(uv[:, 0] - K[0, 2]) * d / K[0, 0], (uv[:, 1] - K[1, 2]) * d / K[1, 1], d])
     world = (cam - E[:, 3]) @ E[:, :3]           # R^T (c - t)
     return world @ E0[:, :3].T + E0[:, 3]
+
+
+def view_points(geom: Dict[str, np.ndarray], i: int, step: int = 2) -> np.ndarray:
+    """All of view i's confident VGGT points (every `step`-th pixel) in camera 0's frame."""
+    depth = geom["depth"][i].astype(np.float64)
+    H, W = depth.shape
+    ys, xs = np.mgrid[0:H:step, 0:W:step]
+    ok = geom["confidence"][i][ys, xs].astype(np.float64) > float(geom.get("conf_threshold", CONF_THRESHOLD))
+    uv = np.column_stack([xs[ok], ys[ok]]).astype(np.float64)
+    return vggt_points(geom, i, uv, depth[ys, xs][ok])
 
 
 def correspondences(geom: Dict[str, np.ndarray], sfm: Dict[str, np.ndarray]

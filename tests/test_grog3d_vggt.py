@@ -64,7 +64,9 @@ def _fake_vggt(store, sfm, k, rows=64, depth_err=None, pose_err_deg=0.0, focal_e
         Kv[1, 1] *= focal_err
         intr.append(Kv)
     depth = np.array(depth)
-    return {"depth": depth, "confidence": np.full_like(depth, 5.0), "extrinsics": np.array(extr),
+    miss = ~np.isfinite(depth)            # real VGGT always predicts a depth; misses are low-confidence
+    depth[miss] = k
+    return {"depth": depth, "confidence": np.where(miss, 1.0, 5.0), "extrinsics": np.array(extr),
             "intrinsics": np.array(intr), "conf_threshold": np.float32(2.0)}
 
 
@@ -119,13 +121,23 @@ def test_grounding_puts_vggt_points_on_the_sfm_points(scene):  # noqa: F811
     assert len(X) == len(scene.points3D)
 
 
-def test_vggt_registration_on_import_ignores_the_mesh_and_reports_its_tilt(posed, tmp_path):  # noqa: F811
-    """Grog3D's mesh tilted against its own VGGT points: the pairs fix the frame, ICP only reports the tilt."""
+def _import_with(store, out, tmp_path, mesh_v, mesh_f, geom):
+    import trimesh
+
+    remote = tmp_path / "remote"
+    remote.mkdir(exist_ok=True)
+    trimesh.Trimesh(mesh_v, mesh_f, process=False).export(remote / "single_repaired.ply")
+    np.savez(remote / "vggt_geometry.npz", **geom)
+    return import_grog3d(store, out, remote / "single_repaired.ply", resolution=48, n_frames=0)
+
+
+def test_held_out_choice_keeps_icp_when_the_mesh_disagrees_with_its_own_vggt_points(posed, tmp_path):  # noqa: F811
+    """A mesh tilted 0.7 deg against exact VGGT points: following VGGT would carry the tilt, ICP removes it.
+    The held-out score has to see that and keep ICP."""
     store, cmd, V, n0, _ = posed
     out = tmp_path / "out"
     views = prepare_grog3d(store, out, 4)
-    work = out / "completion" / "grog3d"
-    with np.load(work / "sfm_views.npz") as z:
+    with np.load(out / "completion" / "grog3d" / "sfm_views.npz") as z:
         sfm = {k: z[k] for k in z.files}
     remote = tmp_path / "remote"
     remote.mkdir()
@@ -134,9 +146,43 @@ def test_vggt_registration_on_import_ignores_the_mesh_and_reports_its_tilt(posed
     np.savez(remote / "vggt_geometry.npz", **_fake_vggt(store, sfm, K_UNITS))
     res = import_grog3d(store, out, remote / "single_repaired.ply", resolution=48, n_frames=0)
     fit = res["registration"]
-    assert res["status"] == "done" and fit["method"] == "vggt correspondences"
-    assert fit["scale"] == pytest.approx(1 / K_UNITS, rel=1e-3) and fit["pair_inliers"] > 0.95
-    assert fit["icp_refinement_deg"] == pytest.approx(TILT_DEG, abs=0.15)
+    assert res["status"] == "done" and fit["method"].startswith("ICP")
+    assert fit["heldout_agreement"]["icp"] >= fit["heldout_agreement"]["piecewise"]
+    assert fit["scale"] == pytest.approx(1 / K_UNITS, rel=0.01)
+    assert min(fit["inlier_fraction_per_view"].values()) > 0.9
+
+
+def test_piecewise_map_wins_when_vggt_misplaces_whole_views(posed, tmp_path):  # noqa: F811
+    """VGGT gives each view its own depth scale (8 % apart, as on the office clip) and the mesh follows VGGT, as
+    Grog3D's does: no single similarity fits every view, the per-view map does, and held-out scoring picks it.
+    (A pose error would not do here: rotating a camera slides its points along this room's walls, which a
+    point-to-surface score cannot see; a depth-scale error moves them off the walls.)"""
+    store, _, V, n0, _ = posed
+    out = tmp_path / "out"
+    prepare_grog3d(store, out, 4)
+    with np.load(out / "completion" / "grog3d" / "sfm_views.npz") as z:
+        sfm = {k: z[k] for k in z.files}
+    from vid2sfm.grog3d_vggt import view_points
+
+    geom = _fake_vggt(store, sfm, K_UNITS, depth_err=lambda i, d: d * (1 + 0.08 * i))
+    # one surface per region, as Grog3D's mesh has: slab j across camera 0's x axis comes from view j only
+    # (all views' copies together would put some copy near every SfM point whatever the registration)
+    clouds = [view_points(geom, i, step=1) for i in range(len(sfm["R"]))]
+    cuts = np.quantile(np.concatenate([c[:, 0] for c in clouds]), np.linspace(0, 1, len(clouds) + 1))
+    cuts[0], cuts[-1] = -np.inf, np.inf
+    pts = np.vstack([c[(c[:, 0] >= cuts[j]) & (c[:, 0] < cuts[j + 1])] for j, c in enumerate(clouds)])
+    h = 1e-4
+    mv = np.vstack([pts, pts + [h, 0, 0], pts + [0, h, 0]])          # a tiny triangle at every VGGT point
+    n = len(pts)
+    mf = np.column_stack([np.arange(n), np.arange(n) + n, np.arange(n) + 2 * n])
+    res = _import_with(store, out, tmp_path, mv, mf, geom)
+    fit = res["registration"]
+    assert res["status"] == "done" and fit["method"].startswith("VGGT per-view piecewise")
+    assert fit["heldout_agreement"]["piecewise"] > fit["heldout_agreement"]["icp"] + 0.05
+    # ~21 % of each view's SfM points fall where the 64-row synthetic grid has no confident VGGT depth, so the
+    # mesh cannot reach them by any registration: 0.79 is this fixture's ceiling
+    assert min(fit["inlier_fraction_per_view"].values()) > 0.75
+    assert all(v["pairs"] >= 20 for v in fit["views"])
 
 
 def test_grounded_mesh_needs_no_registration(posed, tmp_path):  # noqa: F811
