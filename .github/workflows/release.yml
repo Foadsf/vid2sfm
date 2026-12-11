@@ -52,7 +52,7 @@ jobs:
             pip
             cmake
             ninja
-            "pycolmap=4.*=cpu*"
+            pycolmap=4.*=cpu*
 
       - name: Build portable executable (uv)
         if: matrix.installer == 'uv'

@@ -301,6 +301,7 @@ def test_b14_grog3d_extension_archs_handles_spaces_in_paths(tmp_path):
 
 
 def test_b15_point_to_quads_skips_degenerate_quad():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tools.evaluate_against_gt import point_to_quads
     d = point_to_quads(np.array([[0., 0., 0.], [1., 1., 1.]]), [np.zeros((4, 3))])
     assert np.isinf(d).all()  # no valid quad: no distance, not NaN
