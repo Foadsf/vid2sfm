@@ -241,6 +241,7 @@ def _check_gui() -> Dict[str, object]:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
+    from . import studio  # noqa: F401  # the window itself: a Qt module left out of a portable build shows here
     from .viewmodel import MainViewModel
 
     _app = QApplication.instance() or QApplication([])

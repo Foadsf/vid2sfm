@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 from vid2sfm.cli import main as cli_main
@@ -68,3 +69,13 @@ def test_portable_entry_dispatch_routes_gui_and_cli():
         ("cli", ["--version"]),
         ("cli", ["clip.mp4", "-o", "out"]),
     ]
+
+
+def test_the_portable_build_leaves_out_nothing_the_program_imports():
+    """PySide6.QtCharts was excluded while the Studio imports it, so the portable Studio never opened."""
+    root = Path(__file__).resolve().parents[1]
+    spec = (root / "packaging" / "vid2sfm.spec").read_text(encoding="utf-8")
+    excluded = set(re.findall(r'"(PySide6\.\w+)"', spec.split("excludes = [", 1)[1].split("]", 1)[0]))
+    used = {m for p in (root / "vid2sfm").rglob("*.py") for m in re.findall(r"from (PySide6\.\w+) import", p.read_text(encoding="utf-8"))}
+    assert excluded and used
+    assert not excluded & used

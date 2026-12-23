@@ -77,7 +77,6 @@ excludes = [
     "PySide6.Qt3DInput",
     "PySide6.Qt3DLogic",
     "PySide6.Qt3DRender",
-    "PySide6.QtCharts",
     "PySide6.QtDataVisualization",
     "PySide6.QtDesigner",
     "PySide6.QtHelp",
