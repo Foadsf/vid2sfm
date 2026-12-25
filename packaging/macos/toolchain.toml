@@ -20,7 +20,7 @@ bin = "python/bin/python3.12"
 [micromamba]    # creates the conda-forge environment for Intel Macs (BSD-3-Clause)
 url = "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-linux-64"
 sha256 = "73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d"
-bin = "micromamba-linux-64"
+bin = "micromamba"
 
 [libdmg-hfsplus]  # writes .dmg images on Linux, Mozilla's fork (GPL-3.0); built from source
 repo = "https://github.com/mozilla/libdmg-hfsplus.git"

@@ -75,8 +75,11 @@ def fetch(name: str) -> Path:
             with tarfile.open(archive) as t:
                 t.extractall(dest, filter="tar")
         return dest / spec["bin"]
-    archive.chmod(0o755)
-    return archive
+    program = TOOLS / name / spec["bin"]
+    program.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(archive, program)
+    program.chmod(0o755)
+    return program
 
 
 def libdmg() -> tuple[Path, Path]:
@@ -207,8 +210,10 @@ def bundle(app: Path, arch: str) -> None:
     }))
     (app / "Contents" / "PkgInfo").write_text("APPL????", encoding="ascii")
     # compiled once here: the signed app must not be written to when it runs
-    run("uv", "run", "--no-project", "--python", "3.12", "python", "-m", "compileall", "-q", "-j", "0",
-        "--invalidation-mode", "unchecked-hash", "-s", app, home / "lib" / "python3.12", stdout=subprocess.DEVNULL)
+    # no check: some packages carry files that are not meant to compile (templates, Python 2 examples)
+    subprocess.run(["uv", "run", "--no-project", "--python", "3.12", "python", "-m", "compileall", "-q", "-j", "0",
+                    "--invalidation-mode", "unchecked-hash", "-s", str(app), str(home / "lib" / "python3.12")],
+                   check=False, stdout=subprocess.DEVNULL)
 
 
 def sign(app: Path) -> None:
