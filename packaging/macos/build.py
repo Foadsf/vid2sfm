@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import plistlib
 import re
@@ -109,12 +110,29 @@ def conda_python(home: Path, update_lock: bool) -> None:
     base = [mamba, "create", "-y", "-q", "-p", home, "--platform", "osx-64", "--override-channels", "--no-rc"]
     if update_lock or not lock.exists():
         run(*base, "-c", "conda-forge", *CONDA_SPEC, env=env)
-        out = subprocess.run([str(mamba), "env", "export", "-p", str(home), "--explicit", "--sha256"], env=env,
-                             check=True, capture_output=True, text=True).stdout
-        lock.write_text(out, encoding="utf-8", newline="\n")
+        lock.write_text(explicit_lock(home / "conda-meta"), encoding="utf-8", newline="\n")
         print(f"wrote {lock}")
     else:
         run(*base, "-f", lock, env=env)
+
+
+def explicit_lock(meta: Path) -> str:
+    """An @EXPLICIT environment file from what was installed: every package's address and SHA-256, each
+    package after those it depends on."""
+    records = {r["name"]: r for r in (json.loads(p.read_text(encoding="utf-8")) for p in meta.glob("*.json"))}
+    done: dict[str, str] = {}
+
+    def add(name: str, above: tuple[str, ...]) -> None:
+        if name in done or name not in records or name in above:
+            return
+        for need in sorted(records[name].get("depends", [])):
+            add(need.split()[0], (*above, name))
+        done[name] = f"{records[name]['url']}#sha256:{records[name]['sha256']}"
+
+    for name in sorted(records):
+        add(name, ())
+    return "\n".join(["# osx-64, written by: python packaging/macos/build.py x86_64 --update-lock", "@EXPLICIT",
+                      *done.values(), ""])
 
 
 def install_wheels(site: Path, arch: str) -> None:

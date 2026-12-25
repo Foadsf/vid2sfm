@@ -16,5 +16,6 @@ cadquery-ocp>=7.7
 numpy>=1.24
 pycolmap>=4.0
 pye57>=0.4
-PySide6-Essentials>=6.6
-PySide6-Addons>=6.6
+# below 6.12: its wheels say macOS 14 but the bindings in them ask for macOS 26
+PySide6-Essentials>=6.6,<6.12
+PySide6-Addons>=6.6,<6.12
