@@ -163,6 +163,7 @@ def prune(app: Path, arch: str) -> None:
     lib = home / "lib"
     remove(home / "include", home / "conda-meta", home / "man", home / "share" / "man", home / "share" / "doc",
            home / "share" / "terminfo", home / "share" / "info", lib / "pkgconfig", lib / "cmake",
+           home / "sbin", home / "libexec", home / "shiboken6_generator", *lib.glob("tdbc*"), *lib.glob("thread*"),
            *(lib / "python3.12" / n for n in ("test", "idlelib", "tkinter", "turtledemo", "ensurepip")),
            *lib.glob("python3.12/lib-dynload/_tkinter*"), *lib.glob("python3.12/config-*"), *lib.glob("*.a"),
            *lib.glob("tcl*"), *lib.glob("tk*"), *lib.glob("itcl*"), *lib.glob("libtcl*"), *lib.glob("libtk*"),
@@ -211,6 +212,7 @@ def bundle(app: Path, arch: str) -> None:
     launcher, home, _site = check.layout(app)
     launcher.parent.mkdir(parents=True, exist_ok=True)
     run(fetch("zig"), "cc", "-target", f"{TRIPLE[arch]}-macos.11.0", "-O2", "-Wall", "-Wextra",
+        "-Wl,-headerpad_max_install_names",  # room for rcodesign's load command on Intel
         "-o", launcher, HERE / "launcher.c")
     launcher.chmod(0o755)
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
