@@ -15,9 +15,9 @@ _work/
 release/
 packaging/build/
 packaging/dist/
-packaging/dmg_root/
-packaging/dmg_mnt/
-packaging/unpacked/
+packaging/macos/.tools/
+packaging/macos/work/
+packaging/macos/dist/
 build.out
 *.mp4
 *.mov

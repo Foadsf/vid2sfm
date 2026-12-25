@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# PyInstaller spec for portable, vendor-agnostic Vid2SfM executables (used by packaging/build.py).
+# PyInstaller spec for the portable Linux and Windows executables (used by packaging/build.py).
+# The macOS programs are built by packaging/macos/build.py; keep its QT_UNUSED in step with `excludes` below.
 # -*- mode: python -*-
 
 import importlib.util
@@ -11,7 +12,6 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_sub
 
 ROOT = Path(SPECPATH).parent
 sys.path.insert(0, str(ROOT))
-from vid2sfm import __version__  # noqa: E402
 
 datas = [(str(ROOT / "vid2sfm" / "kernels"), "vid2sfm/kernels")]
 binaries = []
@@ -117,7 +117,7 @@ conda_prefix = os.environ.get("CONDA_PREFIX")
 if conda_prefix:
     conda_lib = Path(conda_prefix) / "lib"
     if conda_lib.is_dir():
-        # In conda-forge builds (linux-arm64, macos-x86_64), prefer the environment's own
+        # In conda-forge builds (linux-arm64), prefer the environment's own
         # top-level shared libraries over older host copies (e.g. OpenSSL 3.2+ vs Ubuntu's 3.0).
         rebound = []
         for dest, src, kind in a.binaries:
@@ -157,27 +157,13 @@ elif sys.platform == "win32":
     a.binaries = [b for b in a.binaries if Path(b[0]).name.lower() not in WIN_SYSTEM]
 
 pyz = PYZ(a.pure)
-if sys.platform == "darwin":
-    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="vid2sfm", console=False)
-    coll = COLLECT(exe, a.binaries, a.datas, name="vid2sfm")
-    app = BUNDLE(
-        coll,
-        name="Vid2SfM.app",
-        bundle_identifier="org.vid2sfm.Vid2SfM",
-        info_plist={
-            "CFBundleShortVersionString": __version__,
-            "CFBundleVersion": __version__,
-            "NSHighResolutionCapable": True,
-        },
-    )
-else:
-    exe = EXE(
-        pyz,
-        a.scripts,
-        a.binaries,
-        a.datas,
-        [],
-        name="vid2sfm",
-        console=True,
-        hide_console="hide-early" if sys.platform == "win32" else None,
-    )
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="vid2sfm",
+    console=True,
+    hide_console="hide-early" if sys.platform == "win32" else None,
+)
