@@ -88,10 +88,10 @@ def test_library_of_the_build_machine_is_refused(tmp_path, name):
     assert check.closure([launcher], [launcher], "arm64", tmp_path)[1]
 
 
-def test_the_mac_build_leaves_out_nothing_the_program_imports():
+def test_the_mac_build_keeps_every_qt_module_the_program_imports():
     used = {m for p in (ROOT / "vid2sfm").rglob("*.py")
             for m in re.findall(r"from PySide6\.Qt(\w+) import", p.read_text(encoding="utf-8"))}
-    assert used and not used & set(build.QT_UNUSED)
+    assert used and used <= set(build.QT_KEEP)
 
 
 def _names(path: Path) -> set:

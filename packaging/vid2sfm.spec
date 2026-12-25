@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # PyInstaller spec for the portable Linux and Windows executables (used by packaging/build.py).
-# The macOS programs are built by packaging/macos/build.py; keep its QT_UNUSED in step with `excludes` below.
+# The macOS programs are built by packaging/macos/build.py; a Qt module the program starts to import also goes into its QT_KEEP.
 # -*- mode: python -*-
 
 import importlib.util

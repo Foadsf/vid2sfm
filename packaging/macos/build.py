@@ -40,11 +40,9 @@ LEAST = "15.0"  # the oldest macOS the app runs on: what the opencv wheels ask f
 TRIPLE = {"arm64": "aarch64", "x86_64": "x86_64"}
 CONDA_SPEC = ["python=3.12", "numpy", "pycolmap=4.*=cpu*", "pyside6", "qt6-charts"]
 
-# The same Qt modules that packaging/vid2sfm.spec leaves out of the Linux and Windows programs.
-QT_UNUSED = ("3DAnimation", "3DCore", "3DExtras", "3DInput", "3DLogic", "3DRender", "DataVisualization",
-             "Designer", "Help", "Location", "Multimedia", "MultimediaWidgets", "Pdf", "PdfWidgets", "Positioning",
-             "Qml", "Quick", "Quick3D", "QuickWidgets", "Sensors", "SerialPort", "Sql", "Svg", "SvgWidgets", "Test",
-             "TextToSpeech", "WebChannel", "WebEngineCore", "WebEngineQuick", "WebEngineWidgets", "WebSockets")
+# The Qt bindings that go into the app: what the Studio imports and what those need. PySide6 has about sixty, and
+# conda-forge ships bindings for Qt libraries it does not install.
+QT_KEEP = ("Core", "Gui", "Widgets", "OpenGL", "OpenGLWidgets", "Network", "Charts", "DBus", "PrintSupport")
 QT_PLUGINS = {"platforms", "styles", "imageformats", "iconengines", "platforminputcontexts", "networkinformation",
               "tls", "generic"}
 
@@ -172,8 +170,8 @@ def prune(app: Path, arch: str) -> None:
     remove(*(pyside / n for n in ("examples", "include", "typesystems", "glue", "support", "scripts", "doc")),
            *pyside.glob("*.app"), pyside / "Qt" / "qml", pyside / "Qt" / "libexec", pyside / "Qt" / "translations",
            home / "lib" / "qt6" / "qml")
-    for module in QT_UNUSED:
-        remove(*pyside.glob(f"Qt{module}.*"))
+    remove(*(p for p in pyside.glob("Qt*.*") if p.name.split(".")[0][2:] not in QT_KEEP))
+    remove(*(p for p in (home / "bin").iterdir() if not p.name.startswith("python")))
     for plugins in (pyside / "Qt" / "plugins", lib / "qt6" / "plugins"):
         if plugins.is_dir():
             remove(*(p for p in plugins.iterdir() if p.name not in QT_PLUGINS))
