@@ -22,9 +22,3 @@ runs:
         path: release/*.dmg
         if-no-files-found: error
         compression-level: 0
-    - uses: actions/upload-artifact@v7
-      if: always() && inputs.arch == 'x86_64'
-      with:
-        name: conda-lock
-        path: packaging/macos/conda-osx-64.lock
-        overwrite: true
