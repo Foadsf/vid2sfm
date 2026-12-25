@@ -243,7 +243,9 @@ def sign(app: Path) -> None:
     for p in files:
         subprocess.run([str(rcodesign), "sign", str(p)], check=True, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
-    run(rcodesign, "sign", app, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    done = subprocess.run([str(rcodesign), "sign", str(app)], capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit("rcodesign could not sign the app:\n" + "\n".join((done.stdout + done.stderr).splitlines()[-25:]))
 
 
 def tree(top: Path) -> dict[str, object]:
@@ -264,12 +266,21 @@ def disk_image(app: Path, target: Path, work: Path) -> None:
     if not mkfs:
         raise SystemExit("mkfs.hfsplus not found: install hfsprogs")
     stage = app.parent
+    want = tree(app)
     size = sum(p.lstat().st_size + 8192 for p in stage.rglob("*"))
     raw, back = work / "image.hfs", work / "image.back.hfs"
     with open(raw, "wb") as f:
         f.truncate(int(size * 1.15) + 64 * 1024 * 1024)
     run(mkfs, "-v", "Vid2SfM", raw, stdout=subprocess.DEVNULL)
+    # addall copies what a link points to, so the links are taken out first and made again in the image
+    links = {key: value for key, value in want.items() if isinstance(value, str)}
+    for key in links:
+        (app / key).unlink()
     run(hfs, raw, "addall", stage, stdout=subprocess.DEVNULL)
+    for key, value in links.items():
+        (app / key).symlink_to(value)
+        subprocess.run([str(hfs), str(raw), "symlink", f"/Vid2SfM.app/{key}", str(value)], check=True,
+                       stdout=subprocess.DEVNULL)
     run(hfs, raw, "symlink", "/Applications", "/Applications", stdout=subprocess.DEVNULL)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.unlink(missing_ok=True)
@@ -279,7 +290,7 @@ def disk_image(app: Path, target: Path, work: Path) -> None:
     out.mkdir()
     run(dmg, "extract", target, back, stdout=subprocess.DEVNULL)
     run(hfs, back, "extractall", "/Vid2SfM.app", out, stdout=subprocess.DEVNULL)
-    want, got = tree(app), tree(out)
+    got = tree(out)
     different = sorted(k for k in want.keys() | got.keys() if want.get(k) != got.get(k))
     if different:
         sample = "\n".join(f"  {k}: staged {want.get(k)!s:.80}, in the image {got.get(k)!s:.80}" for k in different[:15])
