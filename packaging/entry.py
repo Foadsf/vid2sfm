@@ -40,8 +40,10 @@ def dispatch(
             return _cli(["--help"])
         try:
             return _studio([])
-        except ImportError:
-            return _cli(["--help"])
+        except ImportError as exc:
+            print(f"Vid2SfM Studio cannot open: {exc}", file=sys.stderr)
+            _cli(["--help"])
+            return 1
     if args[0] in ("studio", "--studio"):
         return _studio(args[1:])
     return _cli(args)

@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-15]
+        os: [ubuntu-24.04, windows-latest]
         python: ["3.12"]
         include:
           - {os: ubuntu-24.04, python: "3.13"}
@@ -41,3 +41,19 @@ jobs:
         run: uv run --python .venv pytest -m "not slow" -q -rs
       - name: Self-test (core + offscreen GUI)
         run: uv run --python .venv python -m vid2sfm --selftest --gui
+
+  # The macOS programs are built here and every Mach-O file in them is read. Nothing is run on a Mac:
+  # that is mac-check.yml, started by hand, which no pull request or release waits for.
+  macos:
+    name: macos (${{ matrix.arch }}, built and checked on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/macos-build
+        with:
+          arch: ${{ matrix.arch }}

@@ -20,8 +20,6 @@ jobs:
           - {target: linux-x86_64, os: ubuntu-22.04, installer: uv}       # oldest glibc (2.35) -> wide Linux portability
           - {target: linux-arm64, os: ubuntu-24.04-arm, installer: mamba} # PySide6 arm64 needs glibc 2.39; pycolmap from conda-forge
           - {target: windows-x86_64, os: windows-latest, installer: uv}
-          - {target: macos-arm64, os: macos-15, installer: uv}
-          - {target: macos-x86_64, os: macos-15-intel, installer: mamba}  # pycolmap CPU from conda-forge
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
@@ -53,7 +51,6 @@ jobs:
             cmake
             ninja
             pillow
-            ${{ runner.os == 'macOS' && 'pyside6' || '' }}
             pycolmap=4.*=cpu*
 
       - name: Build portable executable (uv)
@@ -77,9 +74,7 @@ jobs:
         shell: bash
         run: |
           micromamba run -n build python -m pip install --no-deps .
-          if [ "${{ runner.os }}" = "Linux" ]; then
-            micromamba run -n build python -m pip install "PySide6>=6.6"
-          fi
+          micromamba run -n build python -m pip install "PySide6>=6.6"
           micromamba run -n build python -m pip install \
             "numpy>=1.24" "scipy>=1.10" "opencv-python-headless>=4.8" \
             "trimesh>=4.0" "plyfile>=1.0" "laspy[lazrs]>=2.5" "meshio>=5.3" \
@@ -117,8 +112,23 @@ jobs:
           path: ${{ runner.temp }}/selftest-${{ matrix.target }}.json
           if-no-files-found: error
 
+  # macOS needs no Mac: see packaging/macos/build.py.
+  build-macos:
+    name: build (macos-${{ matrix.arch }}, on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/macos-build
+        with:
+          arch: ${{ matrix.arch }}
+
   publish:
-    needs: build
+    needs: [build, build-macos]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

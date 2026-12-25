@@ -1,0 +1,61 @@
+# Runs the programs that Linux built on real Macs. Started by hand; no pull request and no release waits for it,
+# because GitHub often has no Mac to give.
+#   gh workflow run mac-check.yml -f run_id=<a CI or Release run>
+name: Mac check
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI or Release run whose vid2sfm-macos-* artifacts to try
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  run:
+    name: run (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, os: macos-15}
+          - {arch: x86_64, os: macos-15-intel}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vid2sfm-macos-${{ matrix.arch }}
+          path: dmg
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Copy the app out of the disk image
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/mnt" dmg/*.dmg
+          ditto "$RUNNER_TEMP/mnt/Vid2SfM.app" "$RUNNER_TEMP/Vid2SfM.app"
+          hdiutil detach "$RUNNER_TEMP/mnt"
+      - name: Signature
+        run: codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/Vid2SfM.app"
+      - name: Self-test, command line and offscreen window
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cd "$RUNNER_TEMP"
+          exe="$RUNNER_TEMP/Vid2SfM.app/Contents/MacOS/vid2sfm"
+          "$exe" --version
+          "$exe" --list-devices
+          "$exe" --selftest --gui --json selftest.json
+          cat selftest.json
+          jq -e '.ok == true and .frozen == true and .spirv_kernel == true and .pycolmap != null and .ocp == true and .pyside6 == true' selftest.json
+      - name: The Studio opens a window
+        run: |
+          "$RUNNER_TEMP/Vid2SfM.app/Contents/MacOS/vid2sfm" &
+          pid=$!
+          sleep 45
+          kill -0 $pid
+          kill $pid
+      - name: The app is unchanged by running it
+        run: codesign --verify --deep --strict "$RUNNER_TEMP/Vid2SfM.app"

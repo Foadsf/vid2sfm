@@ -10,6 +10,8 @@ Apache-2.0. Cross-platform (Windows, Linux, macOS), vendor-neutral acceleration 
 
 Self-contained, hardware/vendor-agnostic builds for **Windows (x86_64 `.exe`)**, **Linux (x86_64, arm64 single-file binaries)**, and **macOS (arm64, x86_64 `.dmg`)** are published on the [Releases](https://github.com/Foadsf/vid2sfm/releases) page with `SHA256SUMS.txt`. Each build bundles Python, pycolmap 4, OpenCascade (AP242 STEP), PySide6/OpenGL Studio, the format libraries, and the SPIR-V sharpness kernel while binding dynamically to the host's OpenGL/OpenCL drivers.
 
+The macOS disk images are built on Linux (`python packaging/macos/build.py arm64` or `x86_64`), without a Mac or Apple's SDK: the app carries a whole Python with its packages, every file in it is signed ad hoc and checked for missing libraries. They need macOS 15 or newer and are not notarised, so Gatekeeper asks before the first start. A real Mac is only used by the `Mac check` workflow, which is started by hand.
+
 - Double-click (or run with no arguments, or `vid2sfm studio`) to open **Vid2SfM Studio**.
 - Pass CLI flags or video paths to run headless (`vid2sfm clip.mp4`, `vid2sfm --help`, `vid2sfm --selftest --gui`).
 

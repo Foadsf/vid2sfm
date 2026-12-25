@@ -1,0 +1,27 @@
+# Tools that build the macOS programs on Linux x86_64. build.py downloads them into packaging/macos/.tools/
+# and refuses anything whose SHA-256 does not match. To move to a new version, change url and sha256 together.
+# The zig and rcodesign pins are those of https://github.com/Foadsf/floss-macos-gui-mwe.
+
+[zig]           # C compiler for the launcher; brings the libSystem stubs, so no Apple SDK is needed (MIT)
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+bin = "zig-x86_64-linux-0.16.0/zig"
+
+[rcodesign]     # Apple code signing, reimplemented (MPL-2.0)
+url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"
+bin = "apple-codesign-0.29.0-x86_64-unknown-linux-musl/rcodesign"
+
+[python-arm64]  # relocatable CPython for Apple silicon, astral-sh/python-build-standalone (PSF and others)
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
+sha256 = "608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255"
+bin = "python/bin/python3.12"
+
+[micromamba]    # creates the conda-forge environment for Intel Macs (BSD-3-Clause)
+url = "https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-linux-64"
+sha256 = "73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d"
+bin = "micromamba"
+
+[libdmg-hfsplus]  # writes .dmg images on Linux, Mozilla's fork (GPL-3.0); built from source
+repo = "https://github.com/mozilla/libdmg-hfsplus.git"
+commit = "fa1f1561cad074f5bd75811d3914a4d6191679e1"
